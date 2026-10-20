@@ -27,11 +27,20 @@ def _get():
         return _kernels
     triton, tl, libdevice = _import_triton()
 
-    @triton.jit
-    def _sat_s8(v):
-        return tl.inline_asm_elementwise(
-            "cvt.rni.sat.s8.f32 $0, $1;", "=r,r", [v], dtype=tl.int32, is_pure=True, pack=1
-        )
+    if torch.version.hip is None:
+
+        @triton.jit
+        def _sat_s8(v):
+            return tl.inline_asm_elementwise(
+                "cvt.rni.sat.s8.f32 $0, $1;", "=r,r", [v], dtype=tl.int32, is_pure=True, pack=1
+            )
+
+    else:
+
+        @triton.jit
+        def _sat_s8(v):
+            # no PTX on ROCm: the same rounding and saturation in two steps
+            return tl.clamp(libdevice.rint(v), -128.0, 127.0).to(tl.int32)
 
     @triton.jit
     def _grid(v, SAT: tl.constexpr):
