@@ -198,12 +198,21 @@ def _get_kernels():
         s = tl.interleave(s, s)
         return tl.interleave(s, s)
 
-    @triton.jit
-    def _sat_s8(v):
-        # round-to-nearest-even + saturate to int8 in one PTX cvt (-128 reachable; see SAT)
-        return tl.inline_asm_elementwise(
-            "cvt.rni.sat.s8.f32 $0, $1;", "=r,r", [v], dtype=tl.int32, is_pure=True, pack=1
-        )
+    if torch.version.hip is None:
+
+        @triton.jit
+        def _sat_s8(v):
+            # round-to-nearest-even + saturate to int8 in one PTX cvt (-128 reachable; see SAT)
+            return tl.inline_asm_elementwise(
+                "cvt.rni.sat.s8.f32 $0, $1;", "=r,r", [v], dtype=tl.int32, is_pure=True, pack=1
+            )
+
+    else:
+
+        @triton.jit
+        def _sat_s8(v):
+            # no PTX on ROCm: the same rounding and saturation in two steps
+            return tl.clamp(libdevice.rint(v), -128.0, 127.0).to(tl.int32)
 
     @triton.jit
     def _grid_s8(cb_ptr, code, s, SAT: tl.constexpr):
@@ -214,11 +223,23 @@ def _get_kernels():
         else:
             return tl.clamp(libdevice.rint(v), -127.0, 127.0).to(tl.int32)
 
-    @triton.jit
-    def _dp4a(a, b, c):
-        return tl.inline_asm_elementwise(
-            "dp4a.s32.s32 $0, $1, $2, $3;", "=r,r,r,r", [a, b, c], dtype=tl.int32, is_pure=True, pack=1
-        )
+    if torch.version.hip is None:
+
+        @triton.jit
+        def _dp4a(a, b, c):
+            return tl.inline_asm_elementwise(
+                "dp4a.s32.s32 $0, $1, $2, $3;", "=r,r,r,r", [a, b, c], dtype=tl.int32, is_pure=True, pack=1
+            )
+
+    else:
+
+        @triton.jit
+        def _dp4a(a, b, c):
+            # no PTX on ROCm: the same four int8 products, sign-extended by shifts
+            c += (a << 24 >> 24) * (b << 24 >> 24)
+            c += (a << 16 >> 24) * (b << 16 >> 24)
+            c += (a << 8 >> 24) * (b << 8 >> 24)
+            return c + (a >> 24) * (b >> 24)
 
     @triton.jit
     def w4a8_unpack_kernel(
