@@ -94,6 +94,11 @@ export default function LossSparkline({ points, width = 560, height = 90 }: Prop
   return (
     <div>
       <svg width={width} height={height} className="block">
+        {/* Horizontal reference grid lines */}
+        <line x1={pad} x2={width - pad} y1={height * 0.25} y2={height * 0.25} stroke="#374151" strokeOpacity={0.4} strokeDasharray="2 2" />
+        <line x1={pad} x2={width - pad} y1={height * 0.5} y2={height * 0.5} stroke="#374151" strokeOpacity={0.6} />
+        <line x1={pad} x2={width - pad} y1={height * 0.75} y2={height * 0.75} stroke="#374151" strokeOpacity={0.4} strokeDasharray="2 2" />
+
         <path d={rawPath} fill="none" stroke="rgba(148,163,184,0.35)" strokeWidth={1} />
         <path d={smoothPath} fill="none" stroke="rgba(57,135,229,1)" strokeWidth={2} />
         {fitPath && (

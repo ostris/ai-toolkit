@@ -852,7 +852,6 @@ function Sparkline({
   overlay?: Point[];
   logScale?: boolean;
   marks?: number[];
-  // several equal lines instead of main + overlay
   lines?: { points: Point[]; color: string }[];
 }) {
   const W = 240,
@@ -885,6 +884,10 @@ function Sparkline({
       .join(' ');
   return (
     <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" className="w-full h-11">
+      {/* Reference grid lines */}
+      <line x1={0} x2={W} y1={H * 0.25} y2={H * 0.25} stroke="#374151" strokeOpacity={0.4} strokeDasharray="2 2" vectorEffect="non-scaling-stroke" />
+      <line x1={0} x2={W} y1={H * 0.5} y2={H * 0.5} stroke="#374151" strokeOpacity={0.6} vectorEffect="non-scaling-stroke" />
+      <line x1={0} x2={W} y1={H * 0.75} y2={H * 0.75} stroke="#374151" strokeOpacity={0.4} strokeDasharray="2 2" vectorEffect="non-scaling-stroke" />
       {marks
         .filter(m => m > x0 && m < x1)
         .map(m => {
@@ -933,6 +936,11 @@ function HealthCard({ def, series, space, marks }: { def: CardDef; series: Serie
   const points = def.derive ? def.derive(series) : (series[def.key] ?? []);
   const verdict = def.judge(series, space);
   const latest = points.length ? points[points.length - 1] : null;
+  const first = points.length ? points[0] : null;
+  const valsArr = points.map(p => p.value).filter(Number.isFinite);
+  const minVal = valsArr.length ? Math.min(...valsArr) : null;
+  const maxVal = valsArr.length ? Math.max(...valsArr) : null;
+
   return (
     <div className="bg-gray-900 rounded-lg p-3 flex flex-col gap-1 min-w-0">
       <div className="flex items-center gap-2">
@@ -948,6 +956,10 @@ function HealthCard({ def, series, space, marks }: { def: CardDef; series: Serie
         marks={marks}
         lines={def.lines ? def.lines(series) : undefined}
       />
+      <div className="flex items-center justify-between text-[10px] text-gray-500 font-mono px-0.5">
+        <span>start: {fmt(first?.value)} → end: {fmt(latest?.value)}</span>
+        <span>min: {fmt(minVal)} · max: {fmt(maxVal)}</span>
+      </div>
       <div className="text-[11px] leading-snug text-gray-400 min-h-[2.2em]">{verdict.note}</div>
     </div>
   );
