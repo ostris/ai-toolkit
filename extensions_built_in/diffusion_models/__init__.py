@@ -33,6 +33,7 @@ from .minimax_h3 import (
 from .flux3 import Flux3Model
 from .moss_image import MossImageModel
 from .fibo2 import Fibo2Model
+from .sensenova import SenseNovaModel
 
 AI_TOOLKIT_MODELS = [
     # put a list of models here
@@ -81,4 +82,5 @@ AI_TOOLKIT_MODELS = [
     Flux3Model,
     MossImageModel,
     Fibo2Model,
+    SenseNovaModel,
 ]
