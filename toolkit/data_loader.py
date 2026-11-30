@@ -383,6 +383,15 @@ class PairedImageDataset(Dataset):
         return img, prompt, (self.neg_weight, self.pos_weight)
 
 
+class SizeDatabase(dict):
+    # flags writes so an unchanged multi-GB size cache is not rewritten every run
+    dirty = False
+
+    def __setitem__(self, key, value):
+        self.dirty = True
+        super().__setitem__(key, value)
+
+
 class AiToolkitDataset(LatentCachingMixin, ControlCachingMixin, CLIPCachingMixin, TextEmbeddingCachingMixin, BucketsMixin, CaptionMixin, Dataset):
 
     def __init__(
@@ -537,7 +546,8 @@ class AiToolkitDataset(LatentCachingMixin, ControlCachingMixin, CLIPCachingMixin
         else:
             size_database = {}
         
-        size_database["__version__"] = dataloader_version
+        size_database = SizeDatabase(size_database)
+        dict.__setitem__(size_database, "__version__", dataloader_version)
         self.size_database = size_database
 
         # cache keys come from the model so a model can invalidate them on its own kwargs
@@ -584,8 +594,10 @@ class AiToolkitDataset(LatentCachingMixin, ControlCachingMixin, CLIPCachingMixin
                 bad_count += 1
 
         # save the size database
-        with open(dataset_size_file, 'w') as f:
-            json.dump(size_database, f)
+        if size_database.dirty:
+            # json.dumps is ~4x faster than json.dump, which streams many tiny chunks
+            with open(dataset_size_file, 'w') as f:
+                f.write(json.dumps(size_database))
         
         if self.is_video:
             num_videos = len([x for x in source_items if x.is_video])
