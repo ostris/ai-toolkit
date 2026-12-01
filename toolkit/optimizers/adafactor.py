@@ -261,8 +261,85 @@ class Adafactor(torch.optim.Optimizer):
             lrs = self.base_lrs  # if called before stepping
         return lrs
 
+    # a 2D weight with more elements than CHUNK_ABOVE steps CHUNK_NUMEL elements of rows at a time
+    CHUNK_ABOVE = 1 << 27
+    CHUNK_NUMEL = 1 << 25
+
+    @torch.no_grad()
+    def _step_param_chunked(self, p, group):
+        """_step_param for a large 2D weight with no first moment, in row chunks: the fp32 copies
+        of the grad, the weight and the update are a chunk each, not the whole weight."""
+        grad = p.grad
+        rows, cols = p.shape
+        size = max(1, self.CHUNK_NUMEL // cols)
+        spans = [(start, min(start + size, rows)) for start in range(0, rows, size)]
+        fp32 = {"device": p.device, "dtype": torch.float32}
+
+        state = self.state[p]
+        if len(state) == 0:
+            state["step"] = 0
+            state["exp_avg_sq_row"] = torch.zeros(rows, **fp32)
+            state["exp_avg_sq_col"] = torch.zeros(cols, **fp32)
+            state["RMS"] = 0
+        else:
+            state["exp_avg_sq_row"] = state["exp_avg_sq_row"].to(**fp32)
+            state["exp_avg_sq_col"] = state["exp_avg_sq_col"].to(**fp32)
+
+        eps = group["eps"]
+        if isinstance(eps, tuple) or isinstance(eps, list):
+            eps = eps[0]
+
+        # the weight's RMS and the squared grad's row / column means need every row
+        row_mean = torch.empty(rows, **fp32)
+        col_sum = torch.zeros(cols, **fp32)
+        weight_sq = torch.zeros((), device=p.device, dtype=torch.float64)
+        for start, end in spans:
+            sq = grad[start:end].float().square().add_(eps)
+            row_mean[start:end] = sq.mean(dim=-1)
+            col_sum.add_(sq.sum(dim=-2))
+            weight_sq.add_(p[start:end].float().square().sum(dtype=torch.float64))
+        del sq
+
+        state["step"] += 1
+        state["RMS"] = (weight_sq / p.numel()).sqrt().float()
+        lr = self._get_lr(group, state)
+        beta2t = 1.0 - math.pow(state["step"], group["decay_rate"])
+        exp_avg_sq_row = state["exp_avg_sq_row"]
+        exp_avg_sq_col = state["exp_avg_sq_col"]
+        exp_avg_sq_row.mul_(beta2t).add_(row_mean, alpha=(1.0 - beta2t))
+        exp_avg_sq_col.mul_(beta2t).add_(col_sum.div_(rows), alpha=(1.0 - beta2t))
+        r_factor = (exp_avg_sq_row / exp_avg_sq_row.mean(dim=-1, keepdim=True)).rsqrt_().unsqueeze(-1)
+        c_factor = exp_avg_sq_col.unsqueeze(-2).rsqrt()
+
+        def update_rows(start, end):
+            return torch.mul(r_factor[start:end], c_factor).mul_(grad[start:end].float())
+
+        # so does the update's RMS, which clips it
+        update_sq = torch.zeros((), device=p.device, dtype=torch.float64)
+        for start, end in spans:
+            update_sq.add_(update_rows(start, end).square().sum(dtype=torch.float64))
+        clip = ((update_sq / p.numel()).sqrt().float() / group["clip_threshold"]).clamp_(min=1.0)
+
+        for start, end in spans:
+            update = update_rows(start, end).div_(clip).mul_(lr)
+            target = p[start:end]
+            data = target if p.dtype == torch.float32 else target.float()
+            if group["weight_decay"] != 0:
+                data.add_(data, alpha=(-group["weight_decay"] * lr))
+            data.add_(-update)
+            if p.dtype != torch.float32 and self.stochastic_rounding:
+                copy_stochastic(target, data)
+
     @torch.no_grad()
     def _step_param(self, p, group):
+        if (
+            p.dim() == 2
+            and p.numel() > self.CHUNK_ABOVE
+            and group["beta1"] is None
+            and not p.grad.is_sparse
+            and not isinstance(p, QBytesTensor)
+        ):
+            return self._step_param_chunked(p, group)
         grad = p.grad
         if grad.dtype != torch.float32:
             grad = grad.to(torch.float32)
