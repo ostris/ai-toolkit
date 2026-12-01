@@ -307,8 +307,8 @@ const docs: { [key: string]: ConfigDoc } = {
         <br />
         Each dataset keeps its own settings (captions, control images, repeats, flips, scale, resolution). Datasets whose
         settings would not collate into one batch (for example a different number of control images, video vs image,
-        or different caching) are automatically kept in separate buckets within the pool. All pooled datasets must use
-        the same batch size.
+        or different caching) are automatically kept in separate buckets within the pool. Datasets with different
+        batch sizes are pooled separately, one pool per batch size.
       </>
     ),
   },

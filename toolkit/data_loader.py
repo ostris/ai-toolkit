@@ -839,19 +839,22 @@ def get_dataloader_from_datasets(
     if pool_datasets and len(dataset_config_list) > 1:
         # one dataset over every config: buckets and batches mix across folders.
         # callers already split reg and non-reg into separate loaders.
-        batch_sizes = {c.batch_size if c.batch_size is not None else batch_size for c in dataset_config_list}
-        if len(batch_sizes) > 1:
-            raise ValueError(
-                f"pool_datasets requires every dataset to use the same batch_size, got {sorted(batch_sizes)}"
-            )
         if len({c.buckets for c in dataset_config_list}) > 1:
             raise ValueError("pool_datasets requires buckets to be enabled or disabled on every dataset")
-        datasets.append(AiToolkitDataset(
-            dataset_config_list[0],
-            batch_size=batch_sizes.pop(),
-            sd=sd,
-            source_configs=dataset_config_list,
-        ))
+        # a pool batches at one size, so each batch size gets its own pool
+        configs_by_batch_size = {}
+        for config in dataset_config_list:
+            dataset_batch_size = config.batch_size if config.batch_size is not None else batch_size
+            configs_by_batch_size.setdefault(dataset_batch_size, []).append(config)
+        for dataset_batch_size, pool_configs in configs_by_batch_size.items():
+            if len(configs_by_batch_size) > 1:
+                print_acc(f"Pooling {len(pool_configs)} datasets at batch size {dataset_batch_size}")
+            datasets.append(AiToolkitDataset(
+                pool_configs[0],
+                batch_size=dataset_batch_size,
+                sd=sd,
+                source_configs=pool_configs,
+            ))
     else:
         for config in dataset_config_list:
             # dataset level batch_size overrides the train config batch_size when set
