@@ -84,6 +84,14 @@ AI Toolkit is an easy to use all in one training suite for diffusion models. I t
 ### Experimental
 - [lodestones/Zeta-Chroma](https://huggingface.co/lodestones/Zeta-Chroma) (Zeta Chroma)
 
+## Inference example
+
+The [Z-Image Turbo Diffusers example](examples/z_image_turbo.py) generates a 1024x1024 image and saves it as `example.png`. Run it in an environment with PyTorch, Diffusers, and a CUDA-capable GPU:
+
+```bash
+python examples/z_image_turbo.py
+```
+
 ## Installation
 
 ### Install with the AI Toolkit Manager (experimental)
