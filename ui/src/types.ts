@@ -273,6 +273,9 @@ export interface InsightsConfig {
   sample_dim?: number;
   anchors?: number;
   project_every?: number;
+  layer_history?: boolean;
+  layer_history_every?: number;
+  layer_history_max_tensors?: number;
   embedding_map?: boolean;
   embedding_model?: string;
   embedding_device?: string;

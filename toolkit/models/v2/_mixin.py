@@ -875,6 +875,22 @@ class OstrisModelMixin:
         has no comfy format); False forces a dequantized save. dtype, when
         given, casts the floating point (non-quantized) tensors."""
         from safetensors.torch import save_file
+
+        state_dict = self.aitk_export_state_dict(dtype=dtype, quantized=quantized)
+        parent = os.path.dirname(output_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        save_file(state_dict, output_path, metadata=metadata)
+        del state_dict
+        flush()
+
+    @torch.no_grad()
+    def aitk_export_state_dict(
+        self,
+        dtype: Optional[torch.dtype] = None,
+        quantized: Optional[bool] = None,
+    ) -> Dict[str, torch.Tensor]:
+        """The cpu state dict save_model writes (same arguments)."""
         from toolkit.util.quantize import dequantize_if_quantized
 
         q_entries: Dict[str, torch.Tensor] = {}
@@ -905,14 +921,7 @@ class OstrisModelMixin:
         state_dict.update(q_entries)
         # block_compile wraps blocks in OptimizedModule: drop its "._orig_mod." key segment
         state_dict = {k.replace("._orig_mod.", "."): v for k, v in state_dict.items()}
-        state_dict = self.convert_state_dict_on_save(state_dict)
-
-        parent = os.path.dirname(output_path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        save_file(state_dict, output_path, metadata=metadata)
-        del state_dict
-        flush()
+        return self.convert_state_dict_on_save(state_dict)
 
     # ------------------------------------------------------------------
     # quantization

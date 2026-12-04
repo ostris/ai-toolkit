@@ -1246,6 +1246,220 @@ function Tooltip({ hover }: { hover: Hover | null }) {
 // trajectory
 // ---------------------------------------------------------------------------
 
+interface LayerHistoryPoint {
+  step: number;
+  l2: number;
+  mean: number;
+  max: number;
+}
+
+type LayerMetric = keyof Omit<LayerHistoryPoint, 'step'>;
+
+// the three norms compute_layer_history.py records for every tensor at every
+// checkpoint; the plot shows one at a time because they are not on one scale
+const LAYER_METRICS: { key: LayerMetric; label: string }[] = [
+  { key: 'l2', label: 'L2 norm' },
+  { key: 'mean', label: 'mean' },
+  { key: 'max', label: 'abs max' },
+];
+
+function LayerHistoryViewer({ jobID, jobName }: { jobID: string; jobName: string }) {
+  const [tensorNames, setTensorNames] = useState<string[]>([]);
+  const [loaded, setLoaded] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [search, setSearch] = useState('');
+  const [pickedTensor, setPickedTensor] = useState('');
+  const [metric, setMetric] = useState<LayerMetric>('l2');
+  const [detail, setDetail] = useState<{ tensor: string; points: LayerHistoryPoint[] } | null>(null);
+  const [loadingTensor, setLoadingTensor] = useState(false);
+  const [backfilling, setBackfilling] = useState(false);
+  const [backfillError, setBackfillError] = useState<string | null>(null);
+
+  // The training_insights extension records norms live, so a run in progress
+  // fills this in by itself. A job that predates it gets the checkpoints read
+  // back once, on the server -- the button has to work from a phone, where
+  // "run this python script" is not an option.
+  const backfill = () => {
+    setBackfilling(true);
+    setBackfillError(null);
+    apiClient
+      .post(`/api/jobs/${jobID}/layer_history`)
+      .catch(err => {
+        const tail = err?.response?.data?.stderr || err?.response?.data?.error || '';
+        setBackfillError(
+          `Could not read the checkpoints (${err?.response?.status ?? err?.message ?? 'network error'}).\n`
+            .concat(String(tail).slice(-500)),
+        );
+      })
+      .finally(() => setBackfilling(false));
+  };
+
+  // Poll the names only. The history is the heavy part, and the names are what
+  // changes when a run saves another checkpoint while this is open.
+  usePollLoop(
+    () =>
+      apiClient
+        .get(`/api/jobs/${jobID}/layer_history`, { params: { list: 1 } })
+        .then(res => {
+          const names: string[] = res.data?.tensor_names ?? [];
+          setTensorNames(names);
+          setPickedTensor(prev => (prev && names.includes(prev) ? prev : (names[0] ?? '')));
+          setError(null);
+          setLoaded(true);
+        })
+        .catch(err => {
+          // 404 is the ordinary "not computed yet" answer. Anything else -- a 401
+          // once the stored token goes stale, a server that is not up -- would
+          // otherwise read as an empty panel, which is the wrong thing to say.
+          if (err?.response?.status === 404) {
+            setTensorNames([]);
+            setError(null);
+          } else {
+            setError(
+              `Could not read layer history (${err?.response?.status ?? err?.message ?? 'network error'}). ` +
+                'If the UI is password protected, sign in again so the auth token is refreshed.',
+            );
+          }
+          setLoaded(true);
+        }),
+    // while a backfill is running, poll fast -- and since the loop restarts when
+    // this value changes, finishing one shows up immediately
+    backfilling ? 5000 : 60000,
+    [jobID, backfilling],
+  );
+
+  const query = search.trim().toLowerCase();
+  const filteredTensors = tensorNames.filter(t => t.toLowerCase().includes(query));
+  // a search can filter out the picked tensor: plot the first match instead of
+  // leaving the select showing a value it no longer offers
+  const activeTensor = filteredTensors.includes(pickedTensor) ? pickedTensor : (filteredTensors[0] ?? '');
+
+  // Fetch just the plotted tensor's series so opening the tab parses one line of
+  // the file rather than all of it.
+  useEffect(() => {
+    if (!activeTensor) return;
+    let cancelled = false;
+    setLoadingTensor(true);
+    apiClient
+      .get(`/api/jobs/${jobID}/layer_history`, { params: { tensor: activeTensor } })
+      .then(res => {
+        if (cancelled) return;
+        const points: LayerHistoryPoint[] = (res.data?.points ?? []).filter(
+          (p: LayerHistoryPoint | null) => p != null,
+        );
+        setDetail({ tensor: activeTensor, points });
+      })
+      .catch(() => {
+        if (!cancelled) setDetail({ tensor: activeTensor, points: [] });
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingTensor(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [jobID, activeTensor]);
+
+  if (error) return <div className="text-sm text-red-400 py-4">{error}</div>;
+  if (!loaded) return <div className="text-sm text-gray-400 py-4">Loading layer history...</div>;
+  if (!tensorNames.length)
+    return (
+      <div className="space-y-3 py-2">
+        <div className="text-sm text-gray-500">
+          No per-tensor history for this job yet. It is recorded while a job trains; for an
+          older one, the checkpoints can be read back into {`insights/layer_history.json`}.
+        </div>
+        <button
+          onClick={backfill}
+          disabled={backfilling}
+          className="px-3 py-1.5 rounded text-xs bg-blue-600 text-white hover:bg-blue-500 disabled:opacity-50"
+        >
+          {backfilling ? 'Reading checkpoints...' : 'Compute from checkpoints'}
+        </button>
+        {backfilling && (
+          <div className="text-xs text-gray-500">
+            Runs on the machine hosting the UI. Every checkpoint is loaded once, so a job with
+            many saves takes a minute or two.
+          </div>
+        )}
+        {backfillError && (
+          <div className="text-xs text-red-400 font-mono whitespace-pre-wrap">{backfillError}</div>
+        )}
+        <div className="text-xs text-gray-600">
+          Or on the toolkit machine:{' '}
+          <code className="text-gray-500">python ui_scripts/compute_layer_history.py --job {jobName}</code>
+        </div>
+      </div>
+    );
+
+  // ignore a response that arrived for a tensor the user has since moved off
+  const series = detail?.tensor === activeTensor ? detail.points : [];
+  const points: Point[] = series.map(p => ({ step: p.step, value: p[metric] }));
+
+  const first = points[0];
+  const latest = points[points.length - 1];
+  const valsArr = points.map(p => p.value);
+  const minVal = valsArr.length ? Math.min(...valsArr) : null;
+  const maxVal = valsArr.length ? Math.max(...valsArr) : null;
+
+  return (
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <input
+          type="text"
+          placeholder="Search tensor name..."
+          value={search}
+          onChange={e => setSearch(e.target.value)}
+          className="bg-gray-800 text-xs text-gray-200 px-2.5 py-1 rounded border border-gray-700 w-full md:w-64 focus:outline-none focus:border-blue-500"
+        />
+        <div className="flex items-center gap-3">
+          <div className="flex gap-1">
+            {LAYER_METRICS.map(m => (
+              <button
+                key={m.key}
+                onClick={() => setMetric(m.key)}
+                className={classNames(
+                  'px-2 py-0.5 rounded',
+                  metric === m.key ? 'bg-gray-700 text-white' : 'bg-gray-800 text-gray-400',
+                )}
+              >
+                {m.label}
+              </button>
+            ))}
+          </div>
+          <div className="text-xs text-gray-400 font-mono">
+            {filteredTensors.length} of {tensorNames.length} tensors
+          </div>
+        </div>
+      </div>
+      <div>
+        <select
+          value={activeTensor}
+          onChange={e => setPickedTensor(e.target.value)}
+          className="bg-gray-800 text-xs text-gray-200 px-2.5 py-2 rounded border border-gray-700 w-full focus:outline-none focus:border-blue-500 font-mono truncate"
+        >
+          {filteredTensors.map(name => (
+            <option key={name} value={name}>{name}</option>
+          ))}
+        </select>
+      </div>
+      {loadingTensor && !points.length ? (
+        <div className="text-sm text-gray-400 py-4">Loading tensor...</div>
+      ) : points.length > 1 ? (
+        <div className="space-y-1 bg-gray-950 p-3 rounded">
+          <Sparkline points={points} />
+          <div className="flex items-center justify-between text-[10px] text-gray-500 font-mono px-0.5">
+            <span>start step {first?.step}: {fmt(first?.value)} → end step {latest?.step}: {fmt(latest?.value)}</span>
+            <span>min: {fmt(minVal)} · max: {fmt(maxVal)}</span>
+          </div>
+        </div>
+      ) : (
+        <div className="text-xs text-gray-500 italic py-4 text-center">Not enough checkpoint data for this tensor.</div>
+      )}
+    </div>
+  );
+}
+
 const AXIS_PAIRS: [number, number][] = [
   [0, 1],
   [0, 2],
@@ -2248,6 +2462,10 @@ export default function JobInsights({ job }: Props) {
       <section className="bg-gray-900 rounded-lg p-4 space-y-2">
         <h2 className="text-lg font-semibold uppercase text-gray-500">Weight trajectory</h2>
         <TrajectoryPlot trajectory={files?.trajectory ?? null} />
+      </section>
+      <section className="bg-gray-900 rounded-lg p-4 space-y-2">
+        <h2 className="text-lg font-semibold uppercase text-gray-500">Layer Weight History</h2>
+        <LayerHistoryViewer jobID={job.id} jobName={job.name} />
       </section>
       <section className="bg-gray-900 rounded-lg p-4 space-y-2">
         <h2 className="text-lg font-semibold uppercase text-gray-500">Samples vs. dataset</h2>

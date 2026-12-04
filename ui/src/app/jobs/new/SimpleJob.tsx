@@ -1293,6 +1293,45 @@ export default function SimpleJob({
                     min={1}
                   />
                 )}
+                <div>
+                  <Checkbox
+                    label="Layer Weight History"
+                    docKey="insights.layer_history"
+                    className="pt-1"
+                    checked={insightsConfig.layer_history !== false}
+                    onChange={value => setJobConfig(value, 'config.process[0].insights.layer_history')}
+                  />
+                </div>
+                {insightsConfig.layer_history !== false && (
+                  <NumberInput
+                    label="Layer Norms Every (steps)"
+                    value={insightsConfig.layer_history_every ?? defaultInsightsConfig.layer_history_every!}
+                    onChange={value =>
+                      setJobConfig(
+                        value ?? defaultInsightsConfig.layer_history_every,
+                        'config.process[0].insights.layer_history_every',
+                      )
+                    }
+                    placeholder="eg. 100"
+                    min={10}
+                  />
+                )}
+                {insightsConfig.layer_history !== false && (
+                  <NumberInput
+                    label="Max Tensors (0 = all)"
+                    value={
+                      insightsConfig.layer_history_max_tensors ?? defaultInsightsConfig.layer_history_max_tensors!
+                    }
+                    onChange={value =>
+                      setJobConfig(
+                        value ?? defaultInsightsConfig.layer_history_max_tensors,
+                        'config.process[0].insights.layer_history_max_tensors',
+                      )
+                    }
+                    placeholder="0"
+                    min={0}
+                  />
+                )}
               </div>
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6 mt-4">
                 <SelectInput

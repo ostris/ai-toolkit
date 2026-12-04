@@ -70,6 +70,13 @@ config:
         anchors: 48
         # refresh the trajectory picture every N snapshots (also at every sample)
         project_every: 25
+        # per-tensor norms for the Layer Weight History panel: L2 norm, mean and
+        # abs-max of every trainable tensor. Coarser than `every` on purpose -- on
+        # a full finetune it reads every trainable byte
+        layer_history: true
+        layer_history_every: 100
+        # 0 tracks every trainable tensor; lower it if the JSON gets huge
+        layer_history_max_tensors: 0
         # samples vs. dataset map, computed at every sample step (image samples only)
         embedding_map: true
         # 'latent' = the model's own latent space: the dataset side is the
