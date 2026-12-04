@@ -179,6 +179,11 @@ cython_debug/
 !/output/.gitkeep
 /extensions/*
 !/extensions/example
+# ship with the toolkit: the UI's Insights, Live Batch and adaptive weighting
+# options are the client halves of these, so they are useless without them
+!/extensions/training_insights
+!/extensions/live_learning_monitor
+!/extensions/adaptive_weighting
 /temp
 /wandb
 .vscode/settings.json
