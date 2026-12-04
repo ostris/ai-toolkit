@@ -288,6 +288,19 @@ const docs: { [key: string]: ConfigDoc } = {
       </>
     ),
   },
+  'insights.layer_history': {
+    title: 'Layer Weight History',
+    description: (
+      <>
+        Records the norm, mean and abs-max of every trainable tensor every &quot;Layer Norms Every&quot; steps, for the
+        Layer Weight History panel on the Insights tab. The trajectory measures the weights as one object; this is the
+        per-layer view that shows which tensor ran away when a run goes burnt. Costs three reductions over the
+        trainable weights every N steps: negligible for a LoRA, a read of every trainable byte for a full finetune, so
+        keep it coarser than Measure Every there. A job that predates this can be filled in from its checkpoints with
+        the button on the panel.
+      </>
+    ),
+  },
   'insights.capacity': {
     title: 'Capacity Probe',
     description: (
