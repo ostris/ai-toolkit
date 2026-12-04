@@ -1,4 +1,3 @@
-import copy
 import json
 import os
 import random
@@ -21,7 +20,10 @@ from toolkit import image_utils
 from toolkit.buckets import get_bucket_for_image_size, BucketResolution
 from toolkit.config_modules import DatasetConfig, preprocess_dataset_raw_config
 from toolkit.dataloader_mixins import CaptionMixin, BucketsMixin, LatentCachingMixin, Augments, CLIPCachingMixin, ControlCachingMixin, TextEmbeddingCachingMixin
-from toolkit.data_transfer_object.data_loader import FileItemDTO, DataLoaderBatchDTO
+from toolkit.data_transfer_object.data_loader import FileItemDTO, DataLoaderBatchDTO, read_media_size
+from toolkit.dataloader_mixins import compute_auto_frame_count
+from toolkit.lazy_file_list import LazyFileList, ItemSDView
+from toolkit.size_database import SizeDatabase
 from toolkit.print import print_acc
 from toolkit.accelerator import get_accelerator
 
@@ -437,7 +439,7 @@ class AiToolkitDataset(LatentCachingMixin, ControlCachingMixin, CLIPCachingMixin
         self.random_crop = self.random_scale if self.random_scale else dataset_config.random_crop
         self.resolution = dataset_config.resolution
         self.caption_dict = None
-        self.file_list: List['FileItemDTO'] = []
+        self.file_list = LazyFileList(ItemSDView(sd) if sd is not None else None)
         self.transform = self._build_transform(dataset_config)
 
         for config in self.source_configs:
@@ -505,10 +507,6 @@ class AiToolkitDataset(LatentCachingMixin, ControlCachingMixin, CLIPCachingMixin
         # remove items in the _controls_ folder
         file_list = [x for x in file_list if not os.path.basename(os.path.dirname(x)) == "_controls"]
 
-        if dataset_config.num_repeats > 1:
-            # repeat the list
-            file_list = file_list * dataset_config.num_repeats
-
         # this might take a while
         print_acc(f"Dataset: {dataset_path}")
         if self.is_video:
@@ -519,26 +517,8 @@ class AiToolkitDataset(LatentCachingMixin, ControlCachingMixin, CLIPCachingMixin
         if not os.path.isdir(dataset_path):
             dataset_folder = os.path.dirname(dataset_folder)
         
-        dataset_size_file = os.path.join(dataset_folder, '.aitk_size.json')
-        dataloader_version = "0.1.2"
-        if os.path.exists(dataset_size_file):
-            try:
-                with open(dataset_size_file, 'r') as f:
-                    size_database = json.load(f)
-                
-                if "__version__" not in size_database or size_database["__version__"] != dataloader_version:
-                    print_acc("Upgrading size database to new version")
-                    # old version, delete and recreate
-                    size_database = {}
-            except Exception as e:
-                print_acc(f"Error loading size database: {dataset_size_file}")
-                print_acc(e)
-                size_database = {}
-        else:
-            size_database = {}
-        
-        size_database["__version__"] = dataloader_version
-        self.size_database = size_database
+        # migrates a legacy .aitk_size.json on load
+        size_database = SizeDatabase.load(dataset_folder)
 
         # cache keys come from the model so a model can invalidate them on its own kwargs
         latent_space_version = self.sd.get_latent_space_version() if self.sd is not None else "sd1"
@@ -551,81 +531,194 @@ class AiToolkitDataset(LatentCachingMixin, ControlCachingMixin, CLIPCachingMixin
             if hasattr(self.sd.unet, 'config') and hasattr(self.sd.unet.config, 'temporal_compression_ratio'):
                 temporal_compression = self.sd.unet.config.temporal_compression_ratio
         
-        source_items: List['FileItemDTO'] = []
-        bad_count = 0
-        for file in tqdm(file_list):
+        item_kwargs = dict(
+            dataset_config=dataset_config,
+            dataloader_transforms=transform,
+            dataset_root=dataset_folder,
+            encode_control_in_text_embeddings=self.sd.encode_control_in_text_embeddings if self.sd else False,
+            encode_first_frame_in_text_embeddings=getattr(self.sd, 'encode_first_frame_in_text_embeddings', False) if self.sd else False,
+            dopsd_self_ref=getattr(self.sd, 'dopsd_self_ref', False) if self.sd else False,
+            text_embedding_space_version=text_embedding_space_version,
+            text_embedding_uses_target_size=getattr(self.sd, 'text_embedding_uses_target_size', False) if self.sd else False,
+            te_padding_side=self.sd.te_padding_side if self.sd else "right",
+            latent_space_version=latent_space_version,
+            temporal_compression=temporal_compression,
+            sample_rate=self.sd.sample_rate if (self.is_audio_model or self.is_multimodal_llm) and self.sd is not None else 48000,
+        )
+        # same rules FileItemDTO applies at init, resolved here so items never need building to bucket
+        dataset_is_video = dataset_config.num_frames > 1 or dataset_config.auto_frame_count
+        frame_count_snapper = self.file_list.sd_view.get_frame_count_snapper() if self.file_list.sd_view is not None else None
+
+        num_files = len(file_list)
+        if self.is_audio_model:
+            is_audio = np.ones(num_files, dtype=bool)
+        elif self.is_multimodal_llm:
+            audio_ext_tuple = tuple(audio_extensions)
+            is_audio = np.fromiter((file.lower().endswith(audio_ext_tuple) for file in file_list), dtype=bool, count=num_files)
+        else:
+            is_audio = np.zeros(num_files, dtype=bool)
+        if dataset_is_video:
+            is_video = np.fromiter(
+                (os.path.splitext(file)[1].lower() in video_extensions for file in file_list), dtype=bool, count=num_files)
+        else:
+            is_video = np.zeros(num_files, dtype=bool)
+
+        bad = np.zeros(num_files, dtype=bool)
+
+        def mark_bad(index, error):
+            print_acc(traceback.format_exc())
+            if self.is_video:
+                print_acc(f"Error processing video: {file_list[index]}")
+            else:
+                print_acc(f"Error processing image: {file_list[index]}")
+            print_acc(error)
+            bad[index] = True
+
+        # database keys are paths with the dataset root removed
+        keys = [file.replace(dataset_folder, "") for file in file_list]
+        rows = size_database.lookup(keys)
+
+        # size + mtime of every file; a stored size is only used while they still match
+        file_sizes = []
+        mtimes = []
+        for index, file in enumerate(tqdm(file_list)):
             try:
-                file_item = FileItemDTO(
-                    sd=self.sd,
-                    path=file,
-                    is_audio_model=self.is_audio_model or (self.is_multimodal_llm and file.lower().endswith(tuple(audio_extensions))),
-                    dataset_config=dataset_config,
-                    dataloader_transforms=transform,
-                    size_database=size_database,
-                    dataset_root=dataset_folder,
-                    encode_control_in_text_embeddings=self.sd.encode_control_in_text_embeddings if self.sd else False,
-                    encode_first_frame_in_text_embeddings=getattr(self.sd, 'encode_first_frame_in_text_embeddings', False) if self.sd else False,
-                    dopsd_self_ref=getattr(self.sd, 'dopsd_self_ref', False) if self.sd else False,
-                    text_embedding_space_version=text_embedding_space_version,
-                    text_embedding_uses_target_size=getattr(self.sd, 'text_embedding_uses_target_size', False) if self.sd else False,
-                    te_padding_side=self.sd.te_padding_side if self.sd else "right",
-                    latent_space_version=latent_space_version,
-                    temporal_compression=temporal_compression,
-                    sample_rate=self.sd.sample_rate if (self.is_audio_model or self.is_multimodal_llm) and self.sd is not None else 48000,
-                )
-                source_items.append(file_item)
+                file_stats = os.stat(file)
+                file_sizes.append(file_stats.st_size)
+                mtimes.append(int(file_stats.st_mtime))
             except Exception as e:
-                print_acc(traceback.format_exc())
-                if self.is_video:
-                    print_acc(f"Error processing video: {file}")
-                else:
-                    print_acc(f"Error processing image: {file}")
-                print_acc(e)
-                bad_count += 1
+                file_sizes.append(-1)
+                mtimes.append(-1)
+                mark_bad(index, e)
+        file_sizes = np.asarray(file_sizes, dtype=np.int64)
+        mtimes = np.asarray(mtimes, dtype=np.int64)
+
+        widths = np.zeros(num_files, dtype=np.int32)
+        heights = np.zeros(num_files, dtype=np.int32)
+        total_frames = np.zeros(num_files, dtype=np.int64)
+        # nan = no video info
+        fps = np.full(num_files, np.nan, dtype=np.float64)
+
+        stored = np.zeros(num_files, dtype=bool)
+        has_row = np.flatnonzero((rows >= 0) & ~bad)
+        if len(has_row) > 0:
+            row = rows[has_row]
+            usable = (size_database.file_size[row] == file_sizes[has_row]) & (size_database.mtime[row] == mtimes[has_row])
+            # video entries also carry (total_frames, fps); older entries without them get re-read and upgraded
+            usable &= ~is_video[has_row] | size_database.has_video[row]
+            # audio lengths are always read from the file
+            usable &= ~is_audio[has_row]
+            has_row = has_row[usable]
+            row = row[usable]
+            stored[has_row] = True
+            widths[has_row] = size_database.width[row]
+            heights[has_row] = size_database.height[row]
+            stored_video = is_video[has_row]
+            total_frames[has_row[stored_video]] = size_database.total_frames[row[stored_video]]
+            fps[has_row[stored_video]] = size_database.fps[row[stored_video]]
+
+        # new or changed files have to be opened
+        to_read = np.flatnonzero(~stored & ~bad).tolist()
+        was_read = np.zeros(num_files, dtype=bool)
+        if len(to_read) > 0:
+            for index in tqdm(to_read, desc="Reading new or changed files"):
+                try:
+                    w, h, video_total_frames, video_fps = read_media_size(
+                        file_list[index], bool(is_audio[index]), bool(is_video[index]), dataset_config.fast_image_size,
+                    )
+                    widths[index] = w
+                    heights[index] = h
+                    if video_total_frames is not None:
+                        total_frames[index] = video_total_frames
+                        fps[index] = video_fps
+                    was_read[index] = True
+                except Exception as e:
+                    mark_bad(index, e)
+
+        to_store = np.flatnonzero(was_read & ~is_audio)
+        if len(to_store) > 0:
+            rows[to_store] = size_database.set_rows(
+                [keys[index] for index in to_store.tolist()],
+                rows[to_store],
+                width=widths[to_store],
+                height=heights[to_store],
+                file_size=file_sizes[to_store],
+                mtime=mtimes[to_store],
+                has_video=is_video[to_store],
+                total_frames=total_frames[to_store],
+                fps=fps[to_store],
+            )
+        # keep the stored order in step with the scan
+        size_database.move_to_front(rows[rows >= 0])
+        del keys, rows
 
         # save the size database
-        with open(dataset_size_file, 'w') as f:
-            json.dump(size_database, f)
-        
+        size_database.save()
+        del size_database
+
+        num_frames = np.where(is_video, dataset_config.num_frames, 1).astype(np.int64)
+        if dataset_config.auto_frame_count:
+            for index in np.flatnonzero(is_video & ~bad).tolist():
+                try:
+                    num_frames[index] = compute_auto_frame_count(
+                        int(total_frames[index]), float(fps[index]), dataset_config, frame_count_snapper, temporal_compression,
+                    )
+                except Exception as e:
+                    mark_bad(index, e)
+
+        bad_count = int(bad.sum())
+        if bad_count > 0:
+            keep = ~bad
+            kept_paths = [file for file, kept in zip(file_list, keep.tolist()) if kept]
+            widths, heights, total_frames, fps = widths[keep], heights[keep], total_frames[keep], fps[keep]
+            num_frames, is_video, is_audio = num_frames[keep], is_video[keep], is_audio[keep]
+        else:
+            kept_paths = file_list
+        del file_list
+
+        if dataset_config.num_repeats > 1:
+            # repeat the list
+            repeats = dataset_config.num_repeats
+            kept_paths = kept_paths * repeats
+            widths, heights, total_frames, fps = (np.tile(x, repeats) for x in (widths, heights, total_frames, fps))
+            num_frames, is_video, is_audio = (np.tile(x, repeats) for x in (num_frames, is_video, is_audio))
+
+        num_source_items = len(kept_paths)
         if self.is_video:
-            num_videos = len([x for x in source_items if x.is_video])
-            num_images = len(source_items) - num_videos
+            num_videos = int(is_video.sum())
+            num_images = num_source_items - num_videos
             if num_images > 0:
                 print_acc(f"  -  Found {num_videos} videos and {num_images} images")
             else:
                 print_acc(f"  -  Found {num_videos} videos")
-            assert len(source_items) > 0, f"no videos found in {dataset_path}"
+            assert num_source_items > 0, f"no videos found in {dataset_path}"
         else:
-            print_acc(f"  -  Found {len(source_items)} images")
-            assert len(source_items) > 0, f"no images found in {dataset_path}"
+            print_acc(f"  -  Found {num_source_items} images")
+            assert num_source_items > 0, f"no images found in {dataset_path}"
 
         # handle x axis flips
         if dataset_config.flip_x:
             print_acc("  -  adding x axis flips")
-            current_file_list = [x for x in source_items]
-            for file_item in current_file_list:
-                # create a copy that is flipped on the x axis
-                new_file_item = copy.deepcopy(file_item)
-                new_file_item.flip_x = True
-                source_items.append(new_file_item)
 
         # handle y axis flips
         if dataset_config.flip_y:
             print_acc("  -  adding y axis flips")
-            current_file_list = [x for x in source_items]
-            for file_item in current_file_list:
-                # create a copy that is flipped on the y axis
-                new_file_item = copy.deepcopy(file_item)
-                new_file_item.flip_y = True
-                source_items.append(new_file_item)
+
+        first_pos = len(self.file_list)
+        self.file_list.add_source(
+            item_kwargs, kept_paths, widths, heights, total_frames, fps,
+            num_frames, is_video, is_audio,
+            flip_x=dataset_config.flip_x, flip_y=dataset_config.flip_y,
+        )
+        # items are built on access; build one now so a broken config fails here, not mid-training
+        self.file_list[first_pos]
 
         if dataset_config.flip_x or dataset_config.flip_y:
+            num_with_flips = len(self.file_list) - first_pos
             if self.is_video:
-                print_acc(f"  -  Found {len(source_items)} videos after adding flips")
+                print_acc(f"  -  Found {num_with_flips} videos after adding flips")
             else:
-                print_acc(f"  -  Found {len(source_items)} images after adding flips")
-
-        self.file_list.extend(source_items)
+                print_acc(f"  -  Found {num_with_flips} images after adding flips")
 
     def setup_epoch(self):
         if self.epoch_num == 0:
@@ -671,7 +764,7 @@ class AiToolkitDataset(LatentCachingMixin, ControlCachingMixin, CLIPCachingMixin
         return random.randint(0, len(self.file_list) - 1)
 
     def _get_single_item(self, index, _attempts=0) -> 'FileItemDTO':
-        file_item: 'FileItemDTO' = copy.deepcopy(self.file_list[index])
+        file_item: 'FileItemDTO' = self.file_list.get_for_load(index)
         try:
             file_item.load_and_process_image(file_item.dataloader_transforms or self.transform)
         except Exception as e:
@@ -746,19 +839,22 @@ def get_dataloader_from_datasets(
     if pool_datasets and len(dataset_config_list) > 1:
         # one dataset over every config: buckets and batches mix across folders.
         # callers already split reg and non-reg into separate loaders.
-        batch_sizes = {c.batch_size if c.batch_size is not None else batch_size for c in dataset_config_list}
-        if len(batch_sizes) > 1:
-            raise ValueError(
-                f"pool_datasets requires every dataset to use the same batch_size, got {sorted(batch_sizes)}"
-            )
         if len({c.buckets for c in dataset_config_list}) > 1:
             raise ValueError("pool_datasets requires buckets to be enabled or disabled on every dataset")
-        datasets.append(AiToolkitDataset(
-            dataset_config_list[0],
-            batch_size=batch_sizes.pop(),
-            sd=sd,
-            source_configs=dataset_config_list,
-        ))
+        # a pool batches at one size, so each batch size gets its own pool
+        configs_by_batch_size = {}
+        for config in dataset_config_list:
+            dataset_batch_size = config.batch_size if config.batch_size is not None else batch_size
+            configs_by_batch_size.setdefault(dataset_batch_size, []).append(config)
+        for dataset_batch_size, pool_configs in configs_by_batch_size.items():
+            if len(configs_by_batch_size) > 1:
+                print_acc(f"Pooling {len(pool_configs)} datasets at batch size {dataset_batch_size}")
+            datasets.append(AiToolkitDataset(
+                pool_configs[0],
+                batch_size=dataset_batch_size,
+                sd=sd,
+                source_configs=pool_configs,
+            ))
     else:
         for config in dataset_config_list:
             # dataset level batch_size overrides the train config batch_size when set

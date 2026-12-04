@@ -44,6 +44,95 @@ def print_once(msg):
         printed_messages.append(msg)
 
 
+def read_media_size(path, is_audio_model, is_video, fast_image_size):
+    # opens the file. returns (w, h, video_total_frames, video_fps); audio returns (length_ms, 1, None, None)
+    video_total_frames = None
+    video_fps = None
+    if is_audio_model:
+        # get the length of the audio file in ms
+        with av.open(path) as c:
+            if c.duration is not None:
+                w =  int(c.duration / 1_000)
+            else:
+                s = c.streams.audio[0]
+                w = int(float(s.duration * s.time_base) * 1_000)
+        h = 1
+    elif is_video:
+        # Open the video file
+        video = cv2.VideoCapture(path)
+
+        # Check if video opened successfully
+        if not video.isOpened():
+            raise Exception(f"Error: Could not open video file {path}")
+
+        # Get width and height
+        w = int(video.get(cv2.CAP_PROP_FRAME_WIDTH))
+        h = int(video.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        video_total_frames = int(video.get(cv2.CAP_PROP_FRAME_COUNT))
+        video_fps = video.get(cv2.CAP_PROP_FPS)
+
+        # Release the video capture object immediately
+        video.release()
+    else:
+        if fast_image_size:
+            # original method is significantly faster, but some images are read sideways. Not sure why. Do slow method by default.
+            try:
+                w, h = image_utils.get_image_size(path)
+            except image_utils.UnknownImageFormat:
+                print_once(
+                    f"Warning: Some images in the dataset cannot be fast read. "
+                    + f"This process is faster for png, jpeg"
+                )
+                img = exif_transpose(Image.open(path))
+                w, h = img.size
+        else:
+            img = exif_transpose(Image.open(path))
+            w, h = img.size
+    return w, h, video_total_frames, video_fps
+
+
+def get_item_size(path, size_database, dataset_root, is_audio_model, is_video, fast_image_size):
+    # dict-backed lookup for items built without a resolved size; the dataset scan uses SizeDatabase
+    # returns (w, h, video_total_frames, video_fps); audio returns (length_ms, 1, None, None)
+    if dataset_root is not None:
+        # remove dataset root from path
+        file_key = path.replace(dataset_root, "")
+    else:
+        file_key = os.path.basename(path)
+
+    file_signature = get_quick_signature_string(path)
+    if file_signature is None:
+        raise Exception(f"Error: Could not get file signature for {path}")
+
+    use_db_entry = False
+    db_entry = None
+    if file_key in size_database:
+        db_entry = size_database[file_key]
+        if (
+            db_entry is not None
+            and len(db_entry) >= 3
+            and db_entry[2] == file_signature
+        ):
+            use_db_entry = True
+    if is_audio_model:
+        return read_media_size(path, is_audio_model, is_video, fast_image_size)
+    if is_video:
+        # video entries also carry (total_frames, fps); older 3-item entries
+        # get re-read and upgraded here
+        if use_db_entry and len(db_entry) >= 5:
+            w, h, _, video_total_frames, video_fps = db_entry[:5]
+        else:
+            w, h, video_total_frames, video_fps = read_media_size(path, is_audio_model, is_video, fast_image_size)
+            size_database[file_key] = (w, h, file_signature, video_total_frames, video_fps)
+        return w, h, video_total_frames, video_fps
+    if use_db_entry:
+        w, h, _ = db_entry[:3]
+    else:
+        w, h, _, _ = read_media_size(path, is_audio_model, is_video, fast_image_size)
+        size_database[file_key] = (w, h, file_signature)
+    return w, h, None, None
+
+
 class FileItemDTO(
     LatentCachingFileItemDTOMixin,
     TextEmbeddingFileItemDTOMixin,
@@ -94,78 +183,14 @@ class FileItemDTO(
         self.text_embedding_space_version = kwargs.get("text_embedding_space_version", "sd1")
         # model sizes references against the item's bucket, so the cache key must carry it
         self.text_embedding_uses_target_size = kwargs.get("text_embedding_uses_target_size", False)
-        if dataset_root is not None:
-            # remove dataset root from path
-            file_key = self.path.replace(dataset_root, "")
-        else:
-            file_key = os.path.basename(self.path)
-
-        file_signature = get_quick_signature_string(self.path)
-        if file_signature is None:
-            raise Exception("Error: Could not get file signature for {self.path}")
-
-        use_db_entry = False
-        db_entry = None
-        if file_key in size_database:
-            db_entry = size_database[file_key]
-            if (
-                db_entry is not None
-                and len(db_entry) >= 3
-                and db_entry[2] == file_signature
-            ):
-                use_db_entry = True
-        video_total_frames = None
-        video_fps = None
-        if self.is_audio_model:
-            # get the length of the audio file in ms
-            with av.open(self.path) as c:
-                if c.duration is not None:
-                    w =  int(c.duration / 1_000)
-                else:
-                    s = c.streams.audio[0]
-                    w = int(float(s.duration * s.time_base) * 1_000)
-            h = 1
-        elif self.is_video:
-            # video entries also carry (total_frames, fps); older 3-item entries
-            # get re-read and upgraded here
-            if use_db_entry and len(db_entry) >= 5:
-                w, h, _, video_total_frames, video_fps = db_entry[:5]
-            else:
-                # Open the video file
-                video = cv2.VideoCapture(self.path)
-
-                # Check if video opened successfully
-                if not video.isOpened():
-                    raise Exception(f"Error: Could not open video file {self.path}")
-
-                # Get width and height
-                width = int(video.get(cv2.CAP_PROP_FRAME_WIDTH))
-                height = int(video.get(cv2.CAP_PROP_FRAME_HEIGHT))
-                w, h = width, height
-                video_total_frames = int(video.get(cv2.CAP_PROP_FRAME_COUNT))
-                video_fps = video.get(cv2.CAP_PROP_FPS)
-
-                # Release the video capture object immediately
-                video.release()
-                size_database[file_key] = (width, height, file_signature, video_total_frames, video_fps)
-        elif use_db_entry:
-            w, h, _ = db_entry[:3]
-        else:
-            if self.dataset_config.fast_image_size:
-                # original method is significantly faster, but some images are read sideways. Not sure why. Do slow method by default.
-                try:
-                    w, h = image_utils.get_image_size(self.path)
-                except image_utils.UnknownImageFormat:
-                    print_once(
-                        f"Warning: Some images in the dataset cannot be fast read. "
-                        + f"This process is faster for png, jpeg"
-                    )
-                    img = exif_transpose(Image.open(self.path))
-                    w, h = img.size
-            else:
-                img = exif_transpose(Image.open(self.path))
-                w, h = img.size
-            size_database[file_key] = (w, h, file_signature)
+        # (w, h, video_total_frames, video_fps) resolved by the dataset scan; read here when absent
+        item_size = kwargs.get("item_size", None)
+        if item_size is None:
+            item_size = get_item_size(
+                self.path, size_database, dataset_root, self.is_audio_model, self.is_video,
+                self.dataset_config.fast_image_size,
+            )
+        w, h, video_total_frames, video_fps = item_size
         self.width: int = w
         self.height: int = h
         if self.is_video and self.dataset_config.auto_frame_count:
