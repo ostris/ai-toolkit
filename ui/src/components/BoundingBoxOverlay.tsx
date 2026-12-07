@@ -26,6 +26,8 @@ export interface OverlayBox {
   x2: number;
   label: string;
   type: 'obj' | 'text';
+  // color to draw with when it is not the box's own (boxes that share a color)
+  colorIndex?: number;
 }
 
 // Same as OverlayBox but carries the element's index in the caption's element
@@ -245,7 +247,7 @@ export function BoundingBoxEditor({
         const pos = draft && draft.index === box.elementIndex ? draft.box : box;
         const selected = selectedIndex === box.elementIndex;
         const showSelected = selected && !drawing;
-        const color = boxColor(box.elementIndex);
+        const color = boxColor(box.colorIndex ?? box.elementIndex);
         return (
           <div
             key={box.elementIndex}
@@ -310,7 +312,7 @@ export default function BoundingBoxOverlay({ boxes }: { boxes: OverlayBox[] }) {
   return (
     <div className="absolute inset-0 pointer-events-none">
       {boxes.map((b, i) => {
-        const color = boxColor(i);
+        const color = boxColor(b.colorIndex ?? i);
         return (
           <div
             key={i}

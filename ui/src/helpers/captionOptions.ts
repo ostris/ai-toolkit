@@ -1,7 +1,7 @@
 import { CloudLora, GroupedSelectOption, SelectOption } from "@/types";
 
 type CaptionGroup = 'image' | 'music' | 'video' | 'image/video' | 'image/video/sound';
-type AdditionalSections = 'caption.model_name_or_path2' | 'caption.caption_prompt' | 'caption.max_res' | 'caption.max_new_tokens' | 'caption.fixed_caption' | 'caption.caption_format' | 'caption.extract_vocals_before_transcribe' | 'caption.keep_timestamps' | 'caption.thinking' | 'caption.batch_size' | 'caption.layer_offloading' | 'caption.mtp' | 'caption.cuda_graph' | 'caption.vision_bf16' | 'caption.video_fps' | 'caption.system_prompt';
+type AdditionalSections = 'caption.model_name_or_path2' | 'caption.caption_prompt' | 'caption.max_res' | 'caption.max_new_tokens' | 'caption.fixed_caption' | 'caption.caption_format' | 'caption.extract_vocals_before_transcribe' | 'caption.keep_timestamps' | 'caption.thinking' | 'caption.batch_size' | 'caption.layer_offloading' | 'caption.mtp' | 'caption.cuda_graph' | 'caption.vision_bf16' | 'caption.video_fps' | 'caption.system_prompt' | 'caption.caption_grounding';
 
 export interface CaptionOption {
     name: string;
@@ -270,6 +270,8 @@ export const captionerTypes: CaptionOption[] = [
             'config.process[0].caption.vision_bf16': [true, undefined],
             'config.process[0].caption.video_fps': [2, undefined],
             'config.process[0].caption.thinking': [false, undefined],
+            'config.process[0].caption.caption_grounding': [false, undefined],
+            'config.process[0].caption.grounding_caption_extension': ['', undefined],
             // the ComfyUI file is already W4A8; quantize only applies to the HF repo
             'config.process[0].caption.quantize': [true, true],
             'config.process[0].caption.qtype': ['convrotw4a8', defaultQtype],
@@ -292,6 +294,7 @@ export const captionerTypes: CaptionOption[] = [
             'caption.max_new_tokens',
             'caption.video_fps',
             'caption.thinking',
+            'caption.caption_grounding',
             'caption.mtp',
             'caption.cuda_graph',
             'caption.vision_bf16',

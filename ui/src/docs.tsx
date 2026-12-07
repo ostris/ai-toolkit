@@ -426,6 +426,52 @@ const docs: { [key: string]: ConfigDoc } = {
       </>
     ),
   },
+  'config.process[0].caption.caption_grounding': {
+    title: 'Caption Grounding',
+    description: (
+      <>
+        Also records where the things named in the caption are in the image. After the caption is written, the model
+        is asked a second time about the same image, with the caption&apos;s words numbered, and answers with a word
+        range and a bounding box for each object or person the caption names.
+        <br />
+        <br />
+        The caption file is then JSON instead of plain text, so set Caption Extension to <code>json</code>:
+        <br />
+        <br />
+        <code>
+          {'{"caption":"A blue bird flying over two people","masks":[[[1,2],[410,80,620,260]],[[5,6],[50,600,480,980],[520,610,940,990]]]}'}
+        </code>
+        <br />
+        <br />
+        Each mask starts with a word range <code>[first, last]</code>: positions of the caption&apos;s words, split on
+        spaces, counted from 0, both included (<code>[1,2]</code> is &quot;blue bird&quot;). The lists after it are
+        boxes <code>[x1, y1, x2, y2]</code> on a 0 to 1000 scale from the top left of the image. A range that names
+        several things, like &quot;two people&quot;, has one box per thing. Scenery and anything that cannot be
+        located is left out.
+        <br />
+        <br />
+        Images only: a video gets an empty <code>masks</code> list. The second pass roughly doubles the time per
+        image. Caption LoRAs and Thinking stay active during it; the system prompt is not used for it.
+      </>
+    ),
+  },
+  'config.process[0].caption.grounding_caption_extension': {
+    title: 'Ground Existing Caption',
+    description: (
+      <>
+        Grounds a caption you already have instead of writing a new one. Pick the extension of the existing caption
+        files: for <code>/data/img01.webp</code> and <code>txt</code>, the text of <code>/data/img01.txt</code> is
+        used as the caption, the caption prompt is skipped, and only the grounding pass runs. The result is saved
+        with the Caption Extension chosen above, so use a different one there (for example read <code>txt</code>,
+        write <code>json</code>) to keep the original files.
+        <br />
+        <br />
+        If the existing file is itself a grounded caption, its <code>caption</code> text is used and the boxes are
+        made again. A file with no existing caption, or an empty one, gets a new caption written as usual. With{' '}
+        <code>None</code> every caption is written by the model.
+      </>
+    ),
+  },
 };
 
 export const getDoc = (key: string | null | undefined): ConfigDoc | null => {

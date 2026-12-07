@@ -7,9 +7,21 @@ import { SquareDashed, X } from 'lucide-react';
 import classNames from 'classnames';
 import { BoundingBoxEditor, extractBoxes } from './BoundingBoxOverlay';
 import IdeogramCaptionSidebar, { isIdeogramCaption } from './IdeogramCaptionSidebar';
+import GroundedCaptionSidebar from './GroundedCaptionSidebar';
+import {
+  GroundedCaption,
+  addGroundedBox,
+  groundedEditableBoxes,
+  isGroundedCaption,
+  locateGroundedBox,
+  parseGroundedCaption,
+  serializeGroundedCaption,
+} from '@/helpers/groundedCaption';
 
 export interface PromptBoxEditorState {
-  prompt: string; // current prompt text (plain or Ideogram JSON)
+  prompt: string; // current prompt text (plain, Ideogram JSON or grounded JSON)
+  // what a plain prompt converts to; an existing structured prompt is detected. Defaults to 'ideogram'
+  format?: 'ideogram' | 'grounded';
   aspectRatio?: string; // 'W:H' to shape the placeholder; defaults to 1:1
   title?: string;
   onApply: (newPrompt: string) => void;
@@ -43,6 +55,11 @@ function seedCaption(highLevel: string): string {
   );
 }
 
+// A plain prompt as a grounded caption with nothing located yet.
+function seedGroundedCaption(text: string): string {
+  return JSON.stringify({ caption: text.trim(), masks: [] });
+}
+
 // Parse a 'W:H' string into a CSS aspect-ratio value. Falls back to 1/1.
 function aspectStyle(aspectRatio?: string): string {
   if (!aspectRatio) return '1 / 1';
@@ -64,6 +81,8 @@ const PromptBoxEditorModal: React.FC = () => {
   const [selectedBoxIndex, setSelectedBoxIndex] = useState<number | null>(null);
   const [isDrawing, setIsDrawing] = useState<boolean>(false);
   const [showBoxes, setShowBoxes] = useState<boolean>(true);
+  // grounded captions: the words the next drawn box is for
+  const [wordSelection, setWordSelection] = useState<[number, number] | null>(null);
 
   useEffect(() => setMounted(true), []);
 
@@ -75,9 +94,13 @@ const PromptBoxEditorModal: React.FC = () => {
     setSelectedBoxIndex(null);
     setIsDrawing(false);
     setShowBoxes(true);
+    setWordSelection(null);
   }, [modalInfo]);
 
   const isIdeogram = useMemo(() => isIdeogramCaption(caption), [caption]);
+  const isGrounded = useMemo(() => !isIdeogram && isGroundedCaption(caption), [caption, isIdeogram]);
+  const isStructured = isIdeogram || isGrounded;
+  const convertsToGrounded = modalInfo?.format === 'grounded';
   const isDirty = caption.trim() !== savedCaption.trim();
 
   const apply = useCallback(() => {
@@ -109,28 +132,61 @@ const PromptBoxEditorModal: React.FC = () => {
     [caption],
   );
 
+  // Same for a grounded caption ({caption, masks}); its boxes are [x1, y1, x2, y2]
+  // and elementIndex counts boxes across all masks.
+  const editGrounded = useCallback(
+    (fn: (grounded: GroundedCaption) => any): any => {
+      const grounded = parseGroundedCaption(caption);
+      if (!grounded) return undefined;
+      const result = fn(grounded);
+      setCaption(serializeGroundedCaption(grounded));
+      return result;
+    },
+    [caption],
+  );
+
   const handleBoxChange = useCallback(
     (elementIndex: number, box: { y1: number; x1: number; y2: number; x2: number }) => {
+      if (isGrounded) {
+        editGrounded(grounded => {
+          const at = locateGroundedBox(grounded, elementIndex);
+          if (at) grounded.masks[at.mask].boxes[at.box] = [box.x1, box.y1, box.x2, box.y2];
+        });
+        return;
+      }
       editCaption(els => {
         if (els[elementIndex]) els[elementIndex].bbox = [box.y1, box.x1, box.y2, box.x2];
       });
     },
-    [editCaption],
+    [editCaption, editGrounded, isGrounded],
   );
 
   const handleCreateBox = useCallback(
     (box: { y1: number; x1: number; y2: number; x2: number }) => {
-      const newIndex = editCaption(els => {
-        els.push({ type: 'obj', bbox: [box.y1, box.x1, box.y2, box.x2], desc: '' });
-        return els.length - 1;
-      });
+      let newIndex: any = null;
+      if (isGrounded) {
+        // a drawn box belongs to the words selected in the sidebar
+        if (wordSelection) {
+          newIndex = editGrounded(grounded =>
+            addGroundedBox(grounded, wordSelection[0], wordSelection[1], [box.x1, box.y1, box.x2, box.y2]),
+          );
+        }
+      } else {
+        newIndex = editCaption(els => {
+          els.push({ type: 'obj', bbox: [box.y1, box.x1, box.y2, box.x2], desc: '' });
+          return els.length - 1;
+        });
+      }
       setSelectedBoxIndex(typeof newIndex === 'number' ? newIndex : null);
       setIsDrawing(false);
     },
-    [editCaption],
+    [editCaption, editGrounded, isGrounded, wordSelection],
   );
 
-  const editBoxes = useMemo(() => extractBoxes(safeParse(caption)), [caption]);
+  const editBoxes = useMemo(
+    () => (isGrounded ? groundedEditableBoxes(parseGroundedCaption(caption)) : extractBoxes(safeParse(caption))),
+    [caption, isGrounded],
+  );
 
   if (!mounted) return null;
 
@@ -161,16 +217,16 @@ const PromptBoxEditorModal: React.FC = () => {
                     backgroundSize: '10% 10%',
                   }}
                 />
-                {!isIdeogram && (
+                {!isStructured && (
                   <div className="absolute inset-0 flex items-center justify-center text-center px-6 pointer-events-none">
                     <span className="text-xs text-white/80">
                       No image — this is a layout preview.
                       <br />
-                      Convert to a structured caption to place boxes.
+                      Convert to a {convertsToGrounded ? 'grounded' : 'structured'} caption to place boxes.
                     </span>
                   </div>
                 )}
-                {isIdeogram && showBoxes && (
+                {isStructured && showBoxes && (
                   <BoundingBoxEditor
                     boxes={editBoxes}
                     selectedIndex={selectedBoxIndex}
@@ -184,7 +240,7 @@ const PromptBoxEditorModal: React.FC = () => {
 
               {/* Controls over the preview */}
               <div className="absolute top-2 right-2 flex items-center gap-2 z-20">
-                {isIdeogram && (
+                {isStructured && (
                   <button
                     type="button"
                     onClick={() => {
@@ -234,6 +290,26 @@ const PromptBoxEditorModal: React.FC = () => {
                   onSave={apply}
                   isDirty={isDirty}
                 />
+              ) : isGrounded ? (
+                <GroundedCaptionSidebar
+                  caption={caption}
+                  onChange={setCaption}
+                  selectedBoxIndex={selectedBoxIndex}
+                  onSelectBoxIndex={i => {
+                    setSelectedBoxIndex(i);
+                    if (i != null) setShowBoxes(true);
+                  }}
+                  wordSelection={wordSelection}
+                  onWordSelection={setWordSelection}
+                  canDraw
+                  isDrawing={isDrawing}
+                  onToggleDrawing={() => {
+                    setIsDrawing(d => !d);
+                    setShowBoxes(true);
+                  }}
+                  onSave={apply}
+                  isDirty={isDirty}
+                />
               ) : (
                 <div className="flex flex-col gap-2">
                   <textarea
@@ -245,12 +321,13 @@ const PromptBoxEditorModal: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => {
-                      setCaption(seedCaption(caption));
+                      setCaption(convertsToGrounded ? seedGroundedCaption(caption) : seedCaption(caption));
                       setShowBoxes(true);
                     }}
                     className="flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md border border-purple-500 bg-purple-600/20 text-purple-200 hover:bg-purple-600/30 text-xs transition-colors"
                   >
-                    <SquareDashed className="w-3.5 h-3.5" /> Convert to structured caption
+                    <SquareDashed className="w-3.5 h-3.5" /> Convert to {convertsToGrounded ? 'grounded' : 'structured'}{' '}
+                    caption
                   </button>
                   <div className="flex justify-end">
                     <button

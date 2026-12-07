@@ -12,6 +12,17 @@ import AudioPlayer from './AudioPlayer';
 import { TransformWrapper, TransformComponent } from 'react-zoom-pan-pinch';
 import { BoundingBoxEditor, parseBoundingBoxes, extractBoxes } from './BoundingBoxOverlay';
 import IdeogramCaptionSidebar, { isIdeogramCaption } from './IdeogramCaptionSidebar';
+import GroundedCaptionSidebar from './GroundedCaptionSidebar';
+import {
+  GroundedCaption,
+  addGroundedBox,
+  groundedEditableBoxes,
+  isGroundedCaption,
+  locateGroundedBox,
+  parseGroundedCaption,
+  removeGroundedBox,
+  serializeGroundedCaption,
+} from '@/helpers/groundedCaption';
 import datasetTemplates from '@/helpers/datasetTemplates';
 
 function safeParse(text: string): any {
@@ -47,12 +58,15 @@ export default function DatasetImageViewer({
   const [showBoxes, setShowBoxes] = useState<boolean>(false);
   const [selectedBoxIndex, setSelectedBoxIndex] = useState<number | null>(null);
   const [isDrawing, setIsDrawing] = useState<boolean>(false);
+  // grounded captions: the words the next drawn box is for
+  const [wordSelection, setWordSelection] = useState<[number, number] | null>(null);
   const captionRef = useRef<string>('');
   const savedCaptionRef = useRef<string>('');
   const currentImgPathRef = useRef<string | null>(null);
   const captionAbortRef = useRef<AbortController | null>(null);
 
   const isIdeogram = useMemo(() => isIdeogramCaption(caption), [caption]);
+  const isGrounded = useMemo(() => !isIdeogram && isGroundedCaption(caption), [caption, isIdeogram]);
 
   useEffect(() => setMounted(true), []);
 
@@ -60,12 +74,13 @@ export default function DatasetImageViewer({
   useEffect(() => {
     setSelectedBoxIndex(null);
     setIsDrawing(false);
+    setWordSelection(null);
   }, [imgPath]);
 
-  // Default to showing the editable boxes when an Ideogram caption is present.
+  // Default to showing the editable boxes when an Ideogram or grounded caption is present.
   useEffect(() => {
-    setShowBoxes(isIdeogram);
-  }, [isIdeogram, imgPath]);
+    setShowBoxes(isIdeogram || isGrounded);
+  }, [isIdeogram, isGrounded, imgPath]);
 
   // open/close based on external value
   useEffect(() => {
@@ -259,35 +274,69 @@ export default function DatasetImageViewer({
     [caption],
   );
 
+  // Same for a grounded caption ({caption, masks}); its boxes are [x1, y1, x2, y2]
+  // and elementIndex counts boxes across all masks.
+  const editGrounded = useCallback(
+    (fn: (grounded: GroundedCaption) => any): any => {
+      const grounded = parseGroundedCaption(caption);
+      if (!grounded) return undefined;
+      const result = fn(grounded);
+      setCaption(serializeGroundedCaption(grounded));
+      return result;
+    },
+    [caption],
+  );
+
   const handleBoxChange = useCallback(
     (elementIndex: number, box: { y1: number; x1: number; y2: number; x2: number }) => {
+      if (isGrounded) {
+        editGrounded(grounded => {
+          const at = locateGroundedBox(grounded, elementIndex);
+          if (at) grounded.masks[at.mask].boxes[at.box] = [box.x1, box.y1, box.x2, box.y2];
+        });
+        return;
+      }
       editCaption(els => {
         if (els[elementIndex]) els[elementIndex].bbox = [box.y1, box.x1, box.y2, box.x2];
       });
     },
-    [editCaption],
+    [editCaption, editGrounded, isGrounded],
   );
 
   const handleDeleteBox = useCallback(
     (elementIndex: number) => {
-      editCaption(els => {
-        els.splice(elementIndex, 1);
-      });
+      if (isGrounded) {
+        editGrounded(grounded => removeGroundedBox(grounded, elementIndex));
+      } else {
+        editCaption(els => {
+          els.splice(elementIndex, 1);
+        });
+      }
       setSelectedBoxIndex(null);
     },
-    [editCaption],
+    [editCaption, editGrounded, isGrounded],
   );
 
   const handleCreateBox = useCallback(
     (box: { y1: number; x1: number; y2: number; x2: number }) => {
-      const newIndex = editCaption(els => {
-        els.push({ type: 'obj', bbox: [box.y1, box.x1, box.y2, box.x2], desc: '' });
-        return els.length - 1;
-      });
+      let newIndex: any = null;
+      if (isGrounded) {
+        // a drawn box belongs to the words selected in the sidebar
+        if (wordSelection) {
+          newIndex = editGrounded(grounded =>
+            addGroundedBox(grounded, wordSelection[0], wordSelection[1], [box.x1, box.y1, box.x2, box.y2]),
+          );
+        }
+      } else {
+        newIndex = editCaption(els => {
+          els.push({ type: 'obj', bbox: [box.y1, box.x1, box.y2, box.x2], desc: '' });
+          return els.length - 1;
+        });
+      }
       setSelectedBoxIndex(typeof newIndex === 'number' ? newIndex : null);
       setIsDrawing(false);
     },
-    [editCaption],
+    [editCaption, editGrounded, isGrounded, wordSelection],
   );
 
   // keyboard events while open — skip nav while caption textarea is focused
@@ -384,10 +433,14 @@ export default function DatasetImageViewer({
 
   const isCaptionCurrent = caption.trim() === savedCaption.trim();
   const boundingBoxes = useMemo(() => parseBoundingBoxes(caption), [caption]);
-  const canShowBoxes = Boolean(boundingBoxes && imgPath && !isAudio(imgPath) && !isVideo(imgPath));
+  const isImage = Boolean(imgPath && !isAudio(imgPath) && !isVideo(imgPath));
 
   // Boxes are derived from the (locally edited) caption for the image overlay.
-  const editBoxes = useMemo(() => extractBoxes(safeParse(caption)), [caption]);
+  const editBoxes = useMemo(
+    () => (isGrounded ? groundedEditableBoxes(parseGroundedCaption(caption)) : extractBoxes(safeParse(caption))),
+    [caption, isGrounded],
+  );
+  const canShowBoxes = Boolean((boundingBoxes || (isGrounded && editBoxes.length > 0)) && isImage);
 
   if (!mounted) return null;
 
@@ -550,6 +603,26 @@ export default function DatasetImageViewer({
                   }}
                   isDrawing={isDrawing}
                   onToggleDrawing={() => setIsDrawing(d => !d)}
+                  onSave={saveCaption}
+                  isDirty={!isCaptionCurrent}
+                />
+              ) : isGrounded ? (
+                <GroundedCaptionSidebar
+                  caption={caption}
+                  onChange={setCaption}
+                  selectedBoxIndex={selectedBoxIndex}
+                  onSelectBoxIndex={i => {
+                    setSelectedBoxIndex(i);
+                    if (i != null) setShowBoxes(true);
+                  }}
+                  wordSelection={wordSelection}
+                  onWordSelection={setWordSelection}
+                  canDraw={isImage}
+                  isDrawing={isDrawing}
+                  onToggleDrawing={() => {
+                    setIsDrawing(d => !d);
+                    setShowBoxes(true);
+                  }}
                   onSave={saveCaption}
                   isDirty={!isCaptionCurrent}
                 />

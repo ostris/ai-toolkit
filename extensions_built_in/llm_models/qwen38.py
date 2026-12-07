@@ -361,7 +361,7 @@ class Qwen38LLM(BaseModel):
             frames = frames[0]
         return kind, {"type": "video", "video": "x"}, {"videos": [frames], "fps": self.video_fps}
 
-    def prepare_caption_inputs(self, media_path: Optional[str], instruction: Optional[str] = None) -> dict:
+    def prepare_caption_inputs(self, media_path: Optional[str], instruction: Optional[str] = None, use_system_prompt: bool = True) -> dict:
         """CPU half of caption(): media decode + processor. Safe in a worker thread."""
         instruction = instruction.strip() if instruction and instruction.strip() else self.instruction
         content = []
@@ -371,7 +371,8 @@ class Qwen38LLM(BaseModel):
             kind, entry, media_kwargs = self._load_sample_media(media_path)
             content.append(entry)
         content.append({"type": "text", "text": instruction})
-        msgs = ([{"role": "system", "content": self.system_prompt}] if self.system_prompt is not None else []) + [{"role": "user", "content": content}]
+        system = self.system_prompt if use_system_prompt else None
+        msgs = ([{"role": "system", "content": system}] if system is not None else []) + [{"role": "user", "content": content}]
         text = self.processor.apply_chat_template(msgs, add_generation_prompt=True, tokenize=False, **self._template_kwargs())
         inputs = self.processor(text=text, return_tensors="pt", min_pixels=self.min_pixels, max_pixels=self.max_pixels, **media_kwargs)
         return {"kind": kind, "inputs": inputs}

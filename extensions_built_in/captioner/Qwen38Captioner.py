@@ -2,7 +2,10 @@
 extensions_built_in/llm_models: ComfyUI W4A8 weights kept in their quantization,
 custom DeltaNet + attention stack, CUDA-graph decode and optional MTP speculative
 decoding. LoRAs trained with the qwen38 arch attach as sidechains (BaseCaptioner).
-Text only in the output; audio files are not captioned (use Qwen2.5/3-Omni)."""
+Text only in the output; audio files are not captioned (use Qwen2.5/3-Omni).
+caption_grounding: a second pass per image locates the caption's words and the file
+becomes the JSON of toolkit/caption_grounding.py. With grounding_caption_extension the
+caption is not written but read from the file's existing caption with that extension."""
 
 from collections import OrderedDict
 
@@ -12,6 +15,8 @@ import traceback
 from collections import deque
 
 import torch
+
+from toolkit.caption_grounding import build_grounding_prompt, caption_from_file_text, format_grounding_caption, parse_grounding_response
 
 from .BaseCaptioner import BaseCaptioner, CaptionConfig
 import logging
@@ -23,6 +28,8 @@ logging.disable(logging.WARNING)
 IMAGE_EXTENSIONS = {"jpg", "jpeg", "png", "bmp", "webp"}
 # reasoning budget on top of max_new_tokens when thinking is on
 MAX_THINKING_TOKENS = 4096
+# answer budget of the grounding pass (about 25 tokens per box)
+GROUNDING_MAX_NEW_TOKENS = 1024
 
 
 class Qwen38CaptionConfig(CaptionConfig):
@@ -38,6 +45,10 @@ class Qwen38CaptionConfig(CaptionConfig):
         # frames per second sampled from videos
         self.video_fps = float(kwargs.get("video_fps", 2))
         self.system_prompt = kwargs.get("system_prompt", None) or None
+        # second pass per image: where the caption's words are (toolkit/caption_grounding.py)
+        self.caption_grounding = bool(kwargs.get("caption_grounding", False))
+        # ground the existing caption file with this extension instead of writing a caption
+        self.grounding_caption_extension = str(kwargs.get("grounding_caption_extension", None) or "").strip().lstrip(".") or None
 
 
 class Qwen38Captioner(BaseCaptioner):
@@ -93,13 +104,62 @@ class Qwen38Captioner(BaseCaptioner):
     def _prep_media(self, file_path: str) -> dict:
         """CPU side of one file (image decode / frame extraction, processor); runs in a
         worker thread ahead of the GPU."""
-        item = self.llm.prepare_caption_inputs(file_path, self.resolve_prompt(self.caption_config.caption_prompt, file_path))
+        existing = self._existing_caption(file_path)
+        if existing:
+            from extensions_built_in.llm_models.qwen38 import KIND_IMAGE, _media_kind
+
+            # only images are located: anything else keeps its caption and never reaches the GPU
+            if _media_kind(file_path) != KIND_IMAGE:
+                return {"file": file_path, "caption": existing, "inputs": None}
+            item = self._grounding_inputs(file_path, existing)
+            item["caption"] = existing
+        else:
+            item = self.llm.prepare_caption_inputs(file_path, self.resolve_prompt(self.caption_config.caption_prompt, file_path))
         item["file"] = file_path
         return item
 
+    def _existing_caption(self, file_path: str) -> str:
+        """The caption to ground instead of writing one: the file's caption with
+        grounding_caption_extension, or "" (not asked for, no such file, empty)."""
+        cc = self.caption_config
+        if not (cc.caption_grounding and cc.grounding_caption_extension):
+            return ""
+        try:
+            with open(f"{os.path.splitext(file_path)[0]}.{cc.grounding_caption_extension}", "r", encoding="utf-8") as f:
+                return caption_from_file_text(f.read())
+        except OSError:
+            return ""
+
+    def _grounding_inputs(self, file_path: str, caption: str) -> dict:
+        # the user's system prompt is written for captions, not for this question
+        return self.llm.prepare_caption_inputs(file_path, build_grounding_prompt(caption), use_system_prompt=False)
+
     def _generate(self, item: dict) -> str:
+        if item.get("caption"):
+            # an existing caption: the prepared inputs are already the grounding question
+            masks = self._locate(item, item["caption"]) if item["inputs"] is not None else []
+            return format_grounding_caption(item["caption"], masks)
         out_ids = self.llm.generate_from_inputs(item)
-        return self.llm.decode_text(out_ids)
+        caption = self.llm.decode_text(out_ids)
+        if self.caption_config.caption_grounding:
+            return self._ground(item, caption)
+        return caption
+
+    def _locate(self, prepared: dict, caption: str) -> list:
+        """The masks of a caption from inputs that ask the grounding question."""
+        budget = GROUNDING_MAX_NEW_TOKENS + (MAX_THINKING_TOKENS if self.caption_config.thinking else 0)
+        answer = self.llm.decode_text(self.llm.generate_from_inputs(prepared, max_new_tokens=budget))
+        return parse_grounding_response(answer, caption)
+
+    def _ground(self, item: dict, caption: str) -> str:
+        """The grounding JSON for a caption just written: the model is asked again, about
+        the same image, where the caption's words are. Videos get no masks."""
+        from extensions_built_in.llm_models.qwen38 import KIND_IMAGE
+
+        masks = []
+        if caption and item["kind"] == KIND_IMAGE:
+            masks = self._locate(self._grounding_inputs(item["file"], caption), caption)
+        return format_grounding_caption(caption, masks)
 
     def run_caption_loop(self):
         """Worker threads preprocess files ahead of the GPU; generation runs one file
@@ -143,7 +203,8 @@ class Qwen38Captioner(BaseCaptioner):
                     continue
                 try:
                     caption = self._generate(item)
-                    st = self.llm.last_generation_stats
+                    # unset until the first file that reaches the GPU
+                    st = getattr(self.llm, "last_generation_stats", {})
                     if st.get("seconds"):
                         pbar.set_postfix_str(f"{st['tokens'] / st['seconds']:.1f} tok/s, prompt {st['prompt_tokens']}")
                 except Exception as e:
