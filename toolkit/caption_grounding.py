@@ -48,8 +48,8 @@ FULL_IMAGE_AREA = 0.95
 MIN_BOX_SIDE = 30
 
 _NUMBER = r"\s*(-?\d+(?:\.\d+)?)\s*"
-_BOX_RE = re.compile(r'"bbox(?:_2d)?"\s*:\s*\[' + ",".join([_NUMBER] * 4) + r"\]")
-_LABEL_RE = re.compile(r'"label"\s*:\s*"((?:[^"\\]|\\.)*)"')
+# a label, or a box: any list of four numbers, with or without its key
+_EVENT_RE = re.compile(r'"label"\s*:\s*"((?:[^"\\]|\\.)*)"|\[' + ",".join([_NUMBER] * 4) + r"\]")
 # a label word, with its position when the model wrote one
 _LABEL_WORD_RE = re.compile(r"(?:(\d+):\s*)?(\S+)")
 
@@ -111,32 +111,42 @@ def _label_range(label: str, plain_words: list):
 def parse_grounding_response(text: str, caption: str) -> list:
     """A model's answer to the grounding prompt -> masks for ``caption``, cleaned.
 
-    Every item is read on its own, from its opening brace: an answer cut off at the
-    token limit or one broken item costs only that item, and items closed with the
-    wrong bracket still count. Dropped: labels that are not words of the caption, boxes
-    with a side under MIN_BOX_SIDE, boxes over the whole image. Boxes are clamped to
-    0-1000 with their corners put in order; boxes of the same range are merged into
-    one entry.
+    The answer is read as labels and boxes in the order they are written, not as JSON:
+    a box belongs to the label before it (to the label after it when the answer starts
+    with a box). That reads every shape models give the items: closed with the wrong
+    bracket, one label with many boxes, one object with the label and box keys
+    repeated, cut off at the token limit. Dropped: labels that are not words of the
+    caption (with their boxes), boxes with a side under MIN_BOX_SIDE, boxes over the
+    whole image. Boxes are clamped to 0-1000 with their corners put in order; boxes of
+    the same range are merged into one entry.
     """
     plain_words = [_plain(word) for word in caption.split()]
+    events = [(match.group(1), match.groups()[1:]) for match in _EVENT_RE.finditer(text or "")]
+    box_first = bool(events) and events[0][0] is None
     merged = {}
-    for item in (text or "").split("{")[1:]:
-        box, label = _BOX_RE.search(item), _LABEL_RE.search(item)
-        if not box or not label:
+    span, waiting = None, []
+    for label, numbers in events:
+        if label is None and box_first:
+            waiting.append(numbers)
             continue
-        try:
-            label = json.loads(f'"{label.group(1)}"')
-        except json.JSONDecodeError:
-            label = label.group(1)
-        span = _label_range(label, plain_words)
+        if label is None:
+            boxes = [numbers]
+        else:
+            try:
+                label = json.loads(f'"{label}"')
+            except json.JSONDecodeError:
+                pass
+            span = _label_range(label, plain_words)
+            boxes, waiting = waiting, []
         if span is None:
             continue
-        x1, y1, x2, y2 = (min(max(round(float(value)), 0), BOX_SCALE) for value in box.groups())
-        box = [min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)]
         kept = merged.setdefault(span, [])
-        width, height = box[2] - box[0], box[3] - box[1]
-        if min(width, height) >= MIN_BOX_SIDE and width * height < FULL_IMAGE_AREA * BOX_SCALE * BOX_SCALE and box not in kept:
-            kept.append(box)
+        for numbers in boxes:
+            x1, y1, x2, y2 = (min(max(round(float(value)), 0), BOX_SCALE) for value in numbers)
+            box = [min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)]
+            width, height = box[2] - box[0], box[3] - box[1]
+            if min(width, height) >= MIN_BOX_SIDE and width * height < FULL_IMAGE_AREA * BOX_SCALE * BOX_SCALE and box not in kept:
+                kept.append(box)
     return [[[first, last], *boxes] for (first, last), boxes in merged.items() if boxes]
 
 
