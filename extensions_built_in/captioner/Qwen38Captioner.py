@@ -53,6 +53,15 @@ class Qwen38CaptionConfig(CaptionConfig):
 
 class Qwen38Captioner(BaseCaptioner):
     caption_config_class = Qwen38CaptionConfig
+    # subclasses (other Qwen3.5-family archs) override these
+    llm_arch = "qwen38"
+    llm_label = "Qwen3.8"
+
+    @staticmethod
+    def _llm_class():
+        from extensions_built_in.llm_models.qwen38 import Qwen38LLM
+
+        return Qwen38LLM
 
     def __init__(self, process_id: int, job, config: OrderedDict, **kwargs):
         super(Qwen38Captioner, self).__init__(process_id, job, config, **kwargs)
@@ -60,13 +69,12 @@ class Qwen38Captioner(BaseCaptioner):
 
     def load_model(self):
         from toolkit.config_modules import ModelConfig
-        from extensions_built_in.llm_models.qwen38 import Qwen38LLM
 
         cc = self.caption_config
         if cc.low_vram:
-            print("[AITK] low_vram has no effect for Qwen3.8 (W4A8 weights are ~17 GB and stay resident).")
+            print(f"[AITK] low_vram has no effect for {self.llm_label} (the weights stay resident).")
         model_config = ModelConfig(
-            arch="qwen38",
+            arch=self.llm_arch,
             name_or_path=cc.model_name_or_path,
             quantize=cc.quantize,
             qtype=cc.qtype,
@@ -82,7 +90,7 @@ class Qwen38Captioner(BaseCaptioner):
                 "video_fps": cc.video_fps,
             },
         )
-        llm = Qwen38LLM(self.device_torch, model_config, dtype=cc.dtype)
+        llm = self._llm_class()(self.device_torch, model_config, dtype=cc.dtype)
         llm.add_status_update_hook(lambda s: self.update_status("running", s))
         llm.load_model()
         self.llm = llm
@@ -90,7 +98,7 @@ class Qwen38Captioner(BaseCaptioner):
         self.model = llm.model
         self.processor = llm.processor
         mode = f"MTP depth {cc.mtp_depth}" if cc.mtp else "plain decode"
-        print(f"[AITK] Qwen3.8 ready: {mode}, cuda graphs {'on' if cc.cuda_graph else 'off'}")
+        print(f"[AITK] {self.llm_label} ready: {mode}, cuda graphs {'on' if cc.cuda_graph else 'off'}")
 
     def maybe_compile_models(self):
         # the decode step is already a captured CUDA graph; torch.compile would only

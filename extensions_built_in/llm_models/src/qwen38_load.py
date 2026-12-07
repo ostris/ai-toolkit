@@ -76,6 +76,14 @@ def load_qwen38(
     if status_fn is not None:
         status_fn(f"Reading {len(files)} weight file(s) onto {device}")
     sd = _load_into_device(files, device)
+    embed_key = "model.language_model.embed_tokens.weight"
+    if "lm_head.weight" not in sd:
+        # tied checkpoints (Qwen3.5 0.8B-4B) store only the embedding table
+        if not getattr(config, "tie_word_embeddings", False):
+            raise RuntimeError("Checkpoint has no lm_head.weight and the config does not tie word embeddings")
+        if "model.language_model.embed_tokens.comfy_quant" in sd:
+            raise RuntimeError("Tied lm_head on a quantized embedding table is not supported")
+        sd["lm_head.weight"] = sd[embed_key]
     prequantized = any(k.endswith(".comfy_quant") for k in sd)
     if prequantized:
         sd, n = import_comfy_quantized_layers(model, sd, orig_dtype=dtype, rotated_embedding_rows=True)
@@ -89,7 +97,7 @@ def load_qwen38(
             allowed.add(f"{name}.bias")
     missing = [k for k in result.missing_keys if k not in allowed]
     if missing or result.unexpected_keys:
-        raise RuntimeError(f"Qwen3.8 checkpoint mismatch. missing: {missing[:8]} unexpected: {result.unexpected_keys[:8]}")
+        raise RuntimeError(f"Qwen3.5-family checkpoint mismatch. missing: {missing[:8]} unexpected: {result.unexpected_keys[:8]}")
     leftover = [n for n, p in model.named_parameters() if p.device.type == "meta"]
     if leftover:
         raise RuntimeError(f"Params never loaded: {leftover[:8]}")
