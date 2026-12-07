@@ -28,7 +28,7 @@ logging.disable(logging.WARNING)
 IMAGE_EXTENSIONS = {"jpg", "jpeg", "png", "bmp", "webp"}
 # reasoning budget on top of max_new_tokens when thinking is on
 MAX_THINKING_TOKENS = 4096
-# answer budget of the grounding pass (about 25 tokens per box)
+# answer budget of the grounding pass (about 40 tokens per box)
 GROUNDING_MAX_NEW_TOKENS = 1024
 
 

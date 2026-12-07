@@ -13,34 +13,42 @@ masks: one entry per located part of the caption. [first, last] are word positio
 [x1, y1, x2, y2] on a 0-1000 scale of the image, origin top left (the order Qwen VL
 models answer in). A range that names several things has one box per thing.
 
-The prompt shows the caption with each word's position written before it. Models read
-those positions reliably; asked to count them on their own they get them wrong.
+The prompt shows the caption with each word's position written before it and asks
+for the answer in the shape Qwen VL models are trained to ground in, with the caption
+words as the label: {"label": "3:small 4:brown 5:dog", "bbox_2d": [x1, y1, x2, y2]}.
+Models copy numbered words reliably; asked for bare positions they miscount, and
+asked for a shape of their own they break it.
 """
 
 import json
 import re
-from typing import List
 
-GROUNDING_PROMPT = """Here is a caption of this image, with the position number of each word written before it:
+GROUNDING_PROMPT = """Here is a caption of this image. Each word has its position number written before it:
 
 {caption}
 
-For each object or person the caption names, give the positions of the words that name it and where it is in the image.
+Go through the caption and find the things it names that can be seen in the image: people, animals, objects, their named parts and clothing, and written text. For each one, give the caption words that name it and its bounding box.
 
-Return only JSON in exactly this shape, on one line, with no markdown:
-[[[first,last],[x1,y1,x2,y2]],[[first,last],[x1,y1,x2,y2]]]
+Return only a JSON list on one line, with no markdown, one item per thing:
+[{{"label": "3:small 4:brown 5:dog", "bbox_2d": [x1, y1, x2, y2]}}]
 
-- first and last are the positions of the first and last word of the wording that names the thing: the noun together with its own adjectives. For "3:small 4:brown 5:dog" that is [3,5].
-- every thing gets its own entry with the positions of its own wording, also when two things are named with the same words.
-- the box tightly encloses the whole visible object.
-- wording that covers several things, such as "two birds", is written once per thing: the same [first,last] again, each with its own box.
-- skip scenery and anything wider than most of the image: background, sky, ground, walls, trees, crowds, lighting.
-- skip anything the caption names that is not visible in the image."""
+- label: the words that name the thing, copied from the caption, every word with its own number from the caption. Keep it short: the noun with its own adjectives, and nothing about what it wears, holds or does.
+- parts and clothing are their own items. "0:A 1:girl 2:in 3:a 4:yellow 5:shirt 6:with 7:blue 8:eyes" is three items: "0:A 1:girl" with the box of the whole girl, "3:a 4:yellow 5:shirt" with the box of the shirt, and "7:blue 8:eyes" with a box for each eye.
+- one item per thing. "two birds" or "a pair of gloves" is one item per bird or glove, with the same label and its own box.
+- text written in the image: the label is the quoted words, and the box encloses all of that text. A number or a line of text is one item, not one per character.
+- bbox_2d tightly encloses the whole visible thing.
+- only things the caption names. Something in the image that the caption has no words for gets no item, and a label is never made of words that are not in the caption.
+- leave out the place and the surroundings (room, street, landscape, sky, ground, weather), and words about style, quality, mood, lighting, time of day, and the image as a whole (photo, poster, painting).
+- leave out anything that is not visible in the image."""
 
 BOX_SCALE = 1000
 
-_STRING_RE = re.compile(r'"(?:[^"\\]|\\.)*"')
-_TOKEN_RE = re.compile(r"[\[\]]|-?\d+(?:\.\d+)?")
+_ITEM_RE = re.compile(r"\{[^{}]*\}")
+_NUMBER = r"\s*(-?\d+(?:\.\d+)?)\s*"
+_BOX_RE = re.compile(r'"bbox(?:_2d)?"\s*:\s*\[' + ",".join([_NUMBER] * 4) + r"\]")
+_LABEL_RE = re.compile(r'"label"\s*:\s*"((?:[^"\\]|\\.)*)"')
+# a label word, with its position when the model wrote one
+_LABEL_WORD_RE = re.compile(r"(?:(\d+):\s*)?(\S+)")
 
 
 def caption_from_file_text(text: str) -> str:
@@ -66,89 +74,63 @@ def build_grounding_prompt(caption: str) -> str:
     return GROUNDING_PROMPT.format(caption=number_caption_words(caption))
 
 
-def _lenient_tree(text: str) -> list:
-    """The nested lists of numbers in a model's answer, whatever surrounds them.
-    Reading brackets and numbers instead of parsing JSON survives stray or missing
-    brackets, markdown fences and an answer cut off at the token limit."""
-    root = []
-    stack = [root]
-    for token in _TOKEN_RE.findall(_STRING_RE.sub("", text)):
-        if token == "[":
-            stack[-1].append([])
-            stack.append(stack[-1][-1])
-        elif token == "]":
-            if len(stack) > 1:
-                stack.pop()
-        else:
-            stack[-1].append(int(round(float(token))))
-    return root
+def _plain(word: str) -> str:
+    """A word as it is compared: case and punctuation do not count."""
+    return re.sub(r"\W+", "", word).lower() or word
 
 
-def _is_flat(node) -> bool:
-    return isinstance(node, list) and not any(isinstance(value, list) for value in node)
-
-
-def _boxes(items: list) -> List[List[int]]:
-    """The boxes behind an entry's range: [x1,y1,x2,y2] lists, several of them in one
-    list, a box as two corner points, or the numbers written bare. A list of any other
-    length is a broken box and is skipped on its own, so it cannot shift the others."""
-    boxes, bare, corner = [], [], None
-    for item in items:
-        if not isinstance(item, list):
-            bare.append(item)
-        elif not _is_flat(item):
-            boxes.extend(_boxes(item))
-        elif len(item) == 2:
-            if corner is None:
-                corner = item
-            else:
-                boxes.append(corner + item)
-                corner = None
-        elif len(item) % 4 == 0:
-            boxes.extend(item[i : i + 4] for i in range(0, len(item), 4))
-    if len(bare) % 4 == 0:
-        boxes.extend(bare[i : i + 4] for i in range(0, len(bare), 4))
-    return boxes
-
-
-def _entries(node: list, found: list) -> list:
-    """Every [first, last, boxes] in the tree: a list that starts with a two-number
-    list, or a flat list of a range and whole boxes. Other lists are only wrappers."""
-    for child in node:
-        if not isinstance(child, list) or not child:
-            continue
-        if _is_flat(child[0]) and len(child[0]) == 2:
-            found.append([child[0][0], child[0][1], _boxes(child[1:])])
-        elif _is_flat(child) and len(child) >= 6 and len(child) % 4 == 2:
-            found.append([child[0], child[1], _boxes(child[2:])])
-        else:
-            _entries(child, found)
-    return found
+def _label_range(label: str, plain_words: list):
+    """(first, last) of a label like '3:small 4:brown 5:dog', or None. The words say
+    which caption words are meant and the numbers which occurrence of them: models
+    write a number one off more often than they miscopy a word."""
+    parts = [(int(number) if number else None, _plain(word)) for number, word in _LABEL_WORD_RE.findall(label)]
+    if not parts:
+        return None
+    wanted = [word for _, word in parts]
+    size = len(wanted)
+    # where the label would start, by each of its numbers
+    starts = sorted(number - index for index, (number, _) in enumerate(parts) if number is not None)
+    found = [index for index in range(len(plain_words) - size + 1) if plain_words[index : index + size] == wanted]
+    if found and starts:
+        first = min(found, key=lambda index: abs(index - starts[len(starts) // 2]))
+        return first, first + size - 1
+    if found:
+        # no number: only when the words are in the caption once
+        return (found[0], found[0] + size - 1) if len(found) == 1 else None
+    # a miscopied word: the numbers, when they are one run and most words fit
+    numbers = [number for number, _ in parts]
+    if None in numbers or numbers != list(range(numbers[0], numbers[0] + size)) or numbers[-1] >= len(plain_words):
+        return None
+    hits = sum(plain_words[number] == word for number, word in parts)
+    return (numbers[0], numbers[-1]) if hits * 2 >= size else None
 
 
 def parse_grounding_response(text: str, caption: str) -> list:
     """A model's answer to the grounding prompt -> masks for ``caption``, cleaned.
 
-    Accepts the shapes models actually produce: [[first,last],[box]],
-    [[first,last],[box],[box]], [[first,last],[[box],[box]]], [first,last,x1,y1,x2,y2],
-    a box as [[x1,y1],[x2,y2]], and the same range repeated once per box. Dropped:
-    ranges outside the caption, broken boxes, boxes without area, entries left with no
-    box. Boxes are clamped to 0-1000 with their corners put in order; boxes of the
-    same range are merged into one entry.
+    Every {...} with a label and a box is read on its own, so an answer cut off at the
+    token limit or one broken item costs only that item. Dropped: labels that are not
+    words of the caption, boxes without area. Boxes are clamped to 0-1000 with their
+    corners put in order; boxes of the same range are merged into one entry.
     """
-    word_count = len(caption.split())
+    plain_words = [_plain(word) for word in caption.split()]
     merged = {}
-    for first, last, boxes in _entries(_lenient_tree(text or ""), []):
-        if first > last:
-            first, last = last, first
-        if first < 0 or last >= word_count:
+    for item in _ITEM_RE.findall(text or ""):
+        box, label = _BOX_RE.search(item), _LABEL_RE.search(item)
+        if not box or not label:
             continue
-        kept = merged.setdefault((first, last), [])
-        for box in boxes:
-            x1, y1, x2, y2 = (min(max(value, 0), BOX_SCALE) for value in box)
-            box = [min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)]
-            if box[0] < box[2] and box[1] < box[3] and box not in kept:
-                kept.append(box)
+        try:
+            label = json.loads(f'"{label.group(1)}"')
+        except json.JSONDecodeError:
+            label = label.group(1)
+        span = _label_range(label, plain_words)
+        if span is None:
+            continue
+        x1, y1, x2, y2 = (min(max(round(float(value)), 0), BOX_SCALE) for value in box.groups())
+        box = [min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)]
+        kept = merged.setdefault(span, [])
+        if box[0] < box[2] and box[1] < box[3] and box not in kept:
+            kept.append(box)
     return [[[first, last], *boxes] for (first, last), boxes in merged.items() if boxes]
 
 
