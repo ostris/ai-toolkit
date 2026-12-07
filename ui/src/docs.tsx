@@ -426,6 +426,54 @@ const docs: { [key: string]: ConfigDoc } = {
       </>
     ),
   },
+  'config.process[0].caption.caption_grounding': {
+    title: 'Caption Grounding',
+    description: (
+      <>
+        Also records where the things named in the caption are in the image. After the caption is written, the model
+        is asked a second time about the same image, with the caption&apos;s words numbered, and answers with a word
+        range and a bounding box for each object or person the caption names.
+        <br />
+        <br />
+        The caption file stays the plain caption. The boxes go in a second file next to it, named after the caption
+        file: <code>img01.txt</code> gets <code>img01.boxes.txt</code>, <code>img01.caption</code> gets{' '}
+        <code>img01.boxes.caption</code>. It has one line per located part of the caption:
+        <br />
+        <br />
+        <code>[1, 2], [410, 80, 620, 260]</code>
+        <br />
+        <code>[5, 6], [50, 600, 480, 980], [520, 610, 940, 990]</code>
+        <br />
+        <br />
+        Each line starts with a word range <code>[first, last]</code>: positions of the caption&apos;s words, split on
+        spaces, counted from 0, both included (<code>[1, 2]</code> is &quot;blue bird&quot;). The lists after it are
+        boxes <code>[x1, y1, x2, y2]</code> on a 0 to 1000 scale from the top left of the image. A range that names
+        several things, like &quot;two people&quot;, has one box per thing. Scenery and anything that cannot be
+        located is left out. A list of six or more numbers is a polygon{' '}
+        <code>[x1, y1, x2, y2, x3, y3, ...]</code>: the captioner writes boxes only, polygons are drawn by hand in the
+        dataset viewer.
+        <br />
+        <br />
+        Images only: a video gets no boxes file. The second pass roughly doubles the time per image. Caption LoRAs and Thinking stay active during it; the system prompt is not used for it.
+      </>
+    ),
+  },
+  'config.process[0].caption.use_existing_caption': {
+    title: 'Use Existing Caption',
+    description: (
+      <>
+        Grounds the caption a file already has instead of writing a new one. For <code>/data/img01.webp</code> and
+        Caption Extension <code>txt</code>, the text of <code>/data/img01.txt</code> is used as the caption, the
+        caption prompt is skipped, and only the grounding pass runs. The caption file is left as it is and the boxes
+        are saved next to it as <code>/data/img01.boxes.txt</code>.
+        <br />
+        <br />
+        Without Recaption, an image that already has a boxes file is skipped, so a run only grounds the ones that are
+        not grounded yet. With Recaption, every image is grounded again from its existing caption. A file with no
+        caption, or an empty one, gets a new caption written and grounded as usual.
+      </>
+    ),
+  },
 };
 
 export const getDoc = (key: string | null | undefined): ConfigDoc | null => {

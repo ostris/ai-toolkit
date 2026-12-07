@@ -364,6 +364,109 @@ def _w4a8_act_quant_fake(x2d, act_qmax):
     return [torch.empty(mp, k, device=x2d.device, dtype=torch.int8), torch.empty(mp, device=x2d.device, dtype=torch.float32)]
 
 
+# fused rotate + act-quant for the decode GEMVs: the block regular-Hadamard rotation is
+# kron(R4, .., R4), and R4 = J - 2 * antidiag, so each 4-point factor is sum - 2 * flip
+# along one axis of the block viewed as [4] * P. The rotated values are rounded to the
+# input dtype like rotate()'s matmul output, then quantized exactly like the act-quant
+# kernel; only the fp32 summation order differs from cuBLAS (measured: ~1 int8 code in
+# 10^6 off by one, scales identical). One program per row walks K twice, which beats
+# rotate() + act-quant up to K ~ 6k and loses past it (latency of the serial walk).
+ROT_ACT_QUANT_MAX_K = 6144
+_rot_kernel = None
+
+
+def _get_rot_kernel():
+    global _rot_kernel
+    if _rot_kernel is not None:
+        return _rot_kernel
+    triton, tl, libdevice = _import_triton()
+
+    @triton.jit
+    def _r4(y, AX: tl.constexpr):
+        # [[1,1,1,-1],[1,1,-1,1],[1,-1,1,1],[-1,1,1,1]] along axis AX
+        return tl.sum(y, axis=AX, keep_dims=True) - 2.0 * tl.flip(y, AX)
+
+    @triton.jit
+    def _rot_blocks(v, NB: tl.constexpr, P: tl.constexpr):
+        # v [NB * 4**P] -> every 4**P block times kron(R4, .., R4), unnormalized
+        if P == 4:
+            y = _r4(_r4(_r4(_r4(tl.reshape(v, (NB, 4, 4, 4, 4)), 1), 2), 3), 4)
+        elif P == 3:
+            y = _r4(_r4(_r4(tl.reshape(v, (NB, 4, 4, 4)), 1), 2), 3)
+        elif P == 2:
+            y = _r4(_r4(tl.reshape(v, (NB, 4, 4)), 1), 2)
+        else:
+            y = _r4(tl.reshape(v, (NB, 4)), 1)
+        return tl.reshape(y, (NB * (4**P),))
+
+    @triton.jit
+    def rot_act_quant_kernel(
+        x_ptr, q_ptr, s_ptr, M, K,
+        INV: tl.constexpr, QMAX: tl.constexpr, NB: tl.constexpr, P: tl.constexpr,
+    ):
+        # rows >= M: zeros, scale 1 (the GEMV's padded operand, as w4a8_act_quant_kernel)
+        row = tl.program_id(0)
+        valid = row < M
+        BLOCK: tl.constexpr = NB * (4**P)
+        acc = tl.zeros((BLOCK,), tl.float32)
+        for k0 in range(0, K, BLOCK):
+            offs = k0 + tl.arange(0, BLOCK)
+            v = tl.load(x_ptr + row * K + offs, mask=(offs < K) & valid, other=0.0).to(tl.float32)
+            r = (_rot_blocks(v, NB, P) * INV).to(x_ptr.dtype.element_ty).to(tl.float32)
+            acc = tl.maximum(acc, tl.abs(r))
+        amax = tl.max(acc, axis=0)
+        scale = tl.where(amax > 0, amax / QMAX, 1.0)
+        for k0 in range(0, K, BLOCK):
+            offs = k0 + tl.arange(0, BLOCK)
+            mask = offs < K
+            v = tl.load(x_ptr + row * K + offs, mask=mask & valid, other=0.0).to(tl.float32)
+            r = (_rot_blocks(v, NB, P) * INV).to(x_ptr.dtype.element_ty).to(tl.float32)
+            q = libdevice.rint(r / scale)
+            q = tl.minimum(tl.maximum(q, -1.0 * QMAX), 1.0 * QMAX)
+            tl.store(q_ptr + row * K + offs, q.to(tl.int8), mask=mask)
+        tl.store(s_ptr + row, scale)
+
+    _rot_kernel = rot_act_quant_kernel
+    return _rot_kernel
+
+
+_ROT_P = {4: 1, 16: 2, 64: 3, 256: 4}
+
+
+@torch.library.custom_op("ostris::convrot_rot_act_quant", mutates_args=())
+def _rot_act_quant_op(x2d: torch.Tensor, rot_size: int, act_qmax: int) -> list[torch.Tensor]:
+    """Unrotated rows x2d [M, K] -> rotate(x) int8-quantized ([MP, K] int8, [MP] fp32)."""
+    m, k = x2d.shape
+    mp = _gemv_mp(m)
+    x2d = x2d.contiguous()
+    q = torch.empty(mp, k, device=x2d.device, dtype=torch.int8)
+    s = torch.empty(mp, device=x2d.device, dtype=torch.float32)
+    p = _ROT_P[rot_size]
+    # swept on RTX PRO 6000 at K 2048..12288: 16 rotation blocks of 256 per tile, 8 warps
+    nb = max(1, 4096 // rot_size)
+    _get_rot_kernel()[(mp,)](x2d, q, s, m, k, INV=1.0 / rot_size**0.5, QMAX=act_qmax, NB=nb, P=p, num_warps=8)
+    return [q, s]
+
+
+@_rot_act_quant_op.register_fake
+def _rot_act_quant_fake(x2d, rot_size, act_qmax):
+    return _w4a8_act_quant_fake(x2d, act_qmax)
+
+
+def rotate_act_quant(x: torch.Tensor, rot_size: int, in_features: int, act_qmax: int):
+    """Decode-path activation prep shared by the convrot GEMVs: rotate + per-row int8
+    quant of x [..., in_features] into ([MP, K] int8, [MP] fp32)."""
+    x2d = x.reshape(-1, in_features)
+    if (
+        rot_size in _ROT_P
+        and in_features <= ROT_ACT_QUANT_MAX_K
+        and in_features % rot_size == 0
+        and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
+    ):
+        return _rot_act_quant_op(x2d, rot_size, act_qmax)
+    return _w4a8_act_quant_op(rotate(x, rot_size).reshape(-1, in_features), act_qmax)
+
+
 @torch.library.custom_op("ostris::convrot_w4a8_gemv_prepared", mutates_args=())
 def _w4a8_gemv_prepared_op(
     xq: torch.Tensor,
@@ -579,7 +682,7 @@ class ConvRotW4A8Quantizer(ConvRotInt8Quantizer):
     def prepare_act(self, module, x: torch.Tensor):
         """Rotate + int8-quantize the activation rows once; shareable by every W4A8
         linear that consumes the same input (same in_features / rotation)."""
-        return _w4a8_act_quant_op(rotate(x, module.cw4_rot_size).reshape(-1, module.in_features), self.act_qmax)
+        return rotate_act_quant(x, module.cw4_rot_size, module.in_features, self.act_qmax)
 
     def gemv_prepared(self, module, xq: torch.Tensor, xs: torch.Tensor, shape, dtype: torch.dtype) -> torch.Tensor:
         m = 1
@@ -628,22 +731,23 @@ def apply_forward_hooks(mod, x: torch.Tensor, out: torch.Tensor) -> torch.Tensor
 
 
 def w4a8_grouped_linear(modules, x: torch.Tensor):
-    """Outputs of several linears fed the same input. W4A8 OstrisLinears that share the
-    rotation and are not wrapped (e.g. by an active LoRA) share one rotate+quant of x on
-    the decode path; everything else just runs module(x)."""
+    """Outputs of several linears fed the same input. Convrot int8 / W4A8 OstrisLinears
+    that share the rotation and are not wrapped (e.g. by an active LoRA) share one
+    rotate+quant of x on the decode path; everything else just runs module(x)."""
     outs = [None] * len(modules)
     shared = None
     for i, mod in enumerate(modules):
         q = getattr(mod, "ostris_quantizer", None)
         if (
-            isinstance(q, ConvRotW4A8Quantizer)
+            isinstance(q, ConvRotInt8Quantizer)
             and module_hooks_only(mod)
             and q.gemv_ok(mod, x)
         ):
+            key = (q._rot(mod), mod.in_features, q.act_qmax)
             if shared is None:
-                shared = (mod.cw4_rot_size, mod.in_features, q.prepare_act(mod, x))
-            if shared[0] == mod.cw4_rot_size and shared[1] == mod.in_features:
-                out = q.gemv_prepared(mod, *shared[2], x.shape, x.dtype)
+                shared = (key, q.prepare_act(mod, x))
+            if shared[0] == key:
+                out = q.gemv_prepared(mod, *shared[1], x.shape, x.dtype)
                 outs[i] = apply_forward_hooks(mod, x, out) if mod._forward_hooks else out
                 continue
         outs[i] = mod(x)

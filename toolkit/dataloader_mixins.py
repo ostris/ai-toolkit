@@ -21,6 +21,7 @@ from transformers import CLIPImageProcessor, CLIPVisionModelWithProjection, Sigl
 from toolkit.audio.preserve_pitch import time_stretch_preserve_pitch
 from toolkit.basic import UnusableFileError, flush, value_map
 from toolkit.buckets import get_bucket_for_image_size, get_resolution
+from toolkit.caption_grounding import caption_with_boxes
 from toolkit.config_modules import ControlTypes
 from toolkit.control_generator import ControlGenerator
 from toolkit.dto import DTO, DISK_PREFIX
@@ -474,6 +475,8 @@ class CaptionProcessingDTOMixin:
                     
                     if prompt.strip() == '' and self.dataset_config.default_caption is not None:
                         prompt = self.dataset_config.default_caption
+                    if self.caption_boxes:
+                        prompt = caption_with_boxes(prompt, prompt_path)
             else:
                 prompt = ''
                 if self.dataset_config.default_caption is not None:

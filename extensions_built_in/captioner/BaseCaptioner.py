@@ -15,6 +15,7 @@ import torch
 from jobs.process import BaseExtensionProcess
 import tqdm
 
+from toolkit.caption_grounding import boxes_path
 from toolkit.train_tools import get_torch_dtype
 
 AITK_Status = Literal["running", "stopped", "error", "completed"]
@@ -187,6 +188,19 @@ class BaseCaptioner(BaseExtensionProcess):
             os.remove(caption_file_path)
         with open(caption_file_path, "w", encoding="utf-8") as f:
             f.write(caption)
+        # the boxes file was for the caption this one replaces
+        stale_boxes = boxes_path(caption_file_path)
+        if os.path.exists(stale_boxes):
+            os.remove(stale_boxes)
+
+    def has_caption(self, file_path: str) -> bool:
+        """The file is done: a run without recaption leaves it out."""
+        filename_no_ext = os.path.splitext(file_path)[0]
+        caption_file_path = f"{filename_no_ext}.{self.caption_config.caption_extension}"
+        if not os.path.exists(caption_file_path):
+            return False
+        with open(caption_file_path, "r", encoding="utf-8") as f:
+            return f.read().strip() != ""
 
     def get_caption_for_file(self, file_path: str) -> str:
         raise NotImplementedError("Captioning not implemented for this captioner")
@@ -213,15 +227,7 @@ class BaseCaptioner(BaseExtensionProcess):
         if not self.caption_config.recaption:
             filtered_file_paths = []
             for file_path in self.file_paths:
-                filename_no_ext = os.path.splitext(file_path)[0]
-                caption_file_path = (
-                    f"{filename_no_ext}.{self.caption_config.caption_extension}"
-                )
-                has_caption = False
-                if os.path.exists(caption_file_path):
-                    with open(caption_file_path, "r", encoding="utf-8") as f:
-                        has_caption = f.read().strip() != ""
-                if not has_caption:
+                if not self.has_caption(file_path):
                     filtered_file_paths.append(file_path)
             print(
                 f"Found {len(self.file_paths)} files. {len(filtered_file_paths)} need captioning."
