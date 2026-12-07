@@ -271,7 +271,7 @@ export const captionerTypes: CaptionOption[] = [
             'config.process[0].caption.video_fps': [2, undefined],
             'config.process[0].caption.thinking': [false, undefined],
             'config.process[0].caption.caption_grounding': [false, undefined],
-            'config.process[0].caption.grounding_caption_extension': ['', undefined],
+            'config.process[0].caption.use_existing_caption': [false, undefined],
             // the int8 / W4A8 ComfyUI files keep their layers; the bf16 files are quantized to this on load
             'config.process[0].caption.quantize': [true, true],
             'config.process[0].caption.qtype': ['convrot8', defaultQtype],
@@ -323,7 +323,7 @@ export const captionerTypes: CaptionOption[] = [
             'config.process[0].caption.video_fps': [2, undefined],
             'config.process[0].caption.thinking': [false, undefined],
             'config.process[0].caption.caption_grounding': [false, undefined],
-            'config.process[0].caption.grounding_caption_extension': ['', undefined],
+            'config.process[0].caption.use_existing_caption': [false, undefined],
             // the ComfyUI file is already W4A8; quantize only applies to the HF repo
             'config.process[0].caption.quantize': [true, true],
             'config.process[0].caption.qtype': ['convrotw4a8', defaultQtype],

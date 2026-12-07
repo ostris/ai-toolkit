@@ -1,16 +1,22 @@
-// Grounded caption files (toolkit/caption_grounding.py):
+// Grounded captions (toolkit/caption_grounding.py). In the editors and in a sample
+// prompt a caption and its masks are one string:
 //   {"caption": "A blue bird flying over two people",
 //    "masks": [[[1, 2], [410, 80, 620, 260]], [[5, 6], [50, 600, 480, 980], [520, 610, 940, 990]]]}
 // A mask is a word range [first, last] (positions of the caption's words split on
-// whitespace, from 0, both included) followed by its boxes [x1, y1, x2, y2], 0-1000.
+// whitespace, from 0, both included) followed by its shapes, 0-1000: four numbers
+// are a box [x1, y1, x2, y2], six or more a polygon [x1, y1, x2, y2, x3, y3, ...].
+// In a dataset the caption file stays plain text and the masks are in a boxes file
+// next to it (image.txt + image.boxes.txt), one mask per line, only the lists:
+//   [1, 2], [410, 80, 620, 260]
 import type { EditableBox } from '@/components/BoundingBoxOverlay';
 
-export type GroundedBox = [number, number, number, number];
+// a box or a polygon
+export type GroundedShape = number[];
 
 export interface GroundedMask {
   first: number;
   last: number;
-  boxes: GroundedBox[];
+  boxes: GroundedShape[];
 }
 
 export interface GroundedCaption {
@@ -22,7 +28,17 @@ export interface GroundedCaption {
 
 const isInt = (v: any) => typeof v === 'number' && Number.isFinite(v);
 const isRange = (v: any) => Array.isArray(v) && v.length === 2 && v.every(isInt);
-const isBox = (v: any) => Array.isArray(v) && v.length === 4 && v.every(isInt);
+const isBox = (v: any) =>
+  Array.isArray(v) && (v.length === 4 || (v.length >= 6 && v.length % 2 === 0)) && v.every(isInt);
+
+export const isPolygon = (shape: GroundedShape) => shape.length > 4;
+
+// [x1, y1, x2, y2] around a box or a polygon
+export function shapeBounds(shape: GroundedShape): [number, number, number, number] {
+  const xs = shape.filter((_, i) => i % 2 === 0);
+  const ys = shape.filter((_, i) => i % 2 === 1);
+  return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+}
 
 // Same split as Python's str.split(): the positions in the masks index this list.
 export function captionWords(caption: string): string[] {
@@ -44,7 +60,7 @@ export function parseGroundedCaption(text: string): GroundedCaption | null {
   const masks: GroundedMask[] = [];
   for (const entry of data.masks) {
     if (!Array.isArray(entry) || !isRange(entry[0])) continue;
-    const boxes = entry.slice(1).filter(isBox).map((box: number[]) => [...box] as GroundedBox);
+    const boxes = entry.slice(1).filter(isBox).map((box: number[]) => [...box]);
     if (boxes.length) masks.push({ first: entry[0][0], last: entry[0][1], boxes });
   }
   return { caption: data.caption, masks, raw: data };
@@ -71,8 +87,19 @@ export function groundedEditableBoxes(grounded: GroundedCaption | null): Editabl
   const boxes: EditableBox[] = [];
   grounded.masks.forEach((mask, maskIndex) => {
     const label = words.slice(mask.first, mask.last + 1).join(' ');
-    for (const [x1, y1, x2, y2] of mask.boxes) {
-      boxes.push({ x1, y1, x2, y2, label, type: 'obj', elementIndex: boxes.length, colorIndex: maskIndex });
+    for (const shape of mask.boxes) {
+      const [x1, y1, x2, y2] = shapeBounds(shape);
+      boxes.push({
+        x1,
+        y1,
+        x2,
+        y2,
+        label,
+        type: 'obj',
+        elementIndex: boxes.length,
+        colorIndex: maskIndex,
+        ...(isPolygon(shape) ? { points: [...shape] } : {}),
+      });
     }
   });
   return boxes;
@@ -91,7 +118,7 @@ export function locateGroundedBox(grounded: GroundedCaption, flatIndex: number):
 
 // Add a box for a word range (to the range's mask if there is one). Returns the
 // new box's flat index, or null when the range is not inside the caption.
-export function addGroundedBox(grounded: GroundedCaption, first: number, last: number, box: GroundedBox): number | null {
+export function addGroundedBox(grounded: GroundedCaption, first: number, last: number, box: GroundedShape): number | null {
   if (first < 0 || last < first || last >= captionWords(grounded.caption).length) return null;
   let maskIndex = grounded.masks.findIndex(mask => mask.first === first && mask.last === last);
   if (maskIndex < 0) {
@@ -136,4 +163,39 @@ export function remapMasks(oldWords: string[], newWords: string[], masks: Ground
     if (first >= 0 && first <= last && last < newWords.length) remapped.push({ ...mask, first, last });
   }
   return remapped;
+}
+
+// The boxes file of a caption file: its extension for the caption routes.
+export function boxesExt(captionExt: string): string {
+  return `boxes.${(captionExt || 'txt').replace(/^\.+/, '').trim() || 'txt'}`;
+}
+
+// The masks of a boxes file. Read as number lists in the order written, whatever
+// the line breaks and brackets around them: a list of two starts a word range, and
+// every shape after it is that range's.
+export function parseBoxesFile(text: string): GroundedMask[] {
+  const masks: GroundedMask[] = [];
+  for (const match of (text || '').matchAll(/\[([^\[\]]*)\]/g)) {
+    const numbers = (match[1].match(/-?\d+(?:\.\d+)?/g) || []).map(Number);
+    if (numbers.length === 2) masks.push({ first: numbers[0], last: numbers[1], boxes: [] });
+    else if (masks.length && isBox(numbers)) masks[masks.length - 1].boxes.push(numbers);
+  }
+  return masks.filter(mask => mask.boxes.length > 0);
+}
+
+// The content of a boxes file: one mask per line.
+export function formatBoxesFile(masks: GroundedMask[]): string {
+  return masks
+    .map(mask => [[mask.first, mask.last], ...mask.boxes].map(list => `[${list.join(', ')}]`).join(', '))
+    .join('\n');
+}
+
+// A caption file's text and its boxes file's text as the one string the editors
+// work on. Without masks it is the caption file's text as it is.
+export function joinCaptionAndBoxes(captionText: string, boxesText: string): string {
+  const masks = parseBoxesFile(boxesText);
+  if (!masks.length) return captionText;
+  // a caption file from before the boxes file holds the whole grounded string
+  const caption = parseGroundedCaption(captionText)?.caption ?? captionText.trim();
+  return serializeGroundedCaption({ caption, masks, raw: {} });
 }

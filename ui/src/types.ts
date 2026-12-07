@@ -357,7 +357,7 @@ export interface CaptionProcessConfig {
     video_fps?: number;
     system_prompt?: string;
     caption_grounding?: boolean;
-    grounding_caption_extension?: string | null;
+    use_existing_caption?: boolean;
   }
 }
 

@@ -226,7 +226,20 @@ class Qwen38LLM(BaseModel):
         return 32
 
     def save_model(self, output_path, meta, save_dtype):
-        raise NotImplementedError(f"{self.arch}: only LoRA training is supported (no full-model save)")
+        """Single safetensors file in the HF / ComfyUI key layout, fully dequantized
+        (loads back through load_qwen38 and quantizes on load like the bf16 files)."""
+        from safetensors.torch import save_file
+
+        from toolkit.metadata import get_meta_for_safetensors
+
+        from .src.qwen38_load import full_state_dict
+
+        if not output_path.endswith(".safetensors"):
+            output_path += ".safetensors"
+        sd = full_state_dict(self.model, save_dtype)
+        save_file(sd, output_path, metadata=get_meta_for_safetensors(meta, name=self.arch))
+        del sd
+        flush()
 
     # LoRA keys are model-relative (model.language_model.layers.N....), the HF layout
     def convert_lora_weights_before_save(self, state_dict):

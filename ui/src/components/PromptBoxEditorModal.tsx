@@ -5,7 +5,7 @@ import { Dialog, DialogBackdrop, DialogPanel } from '@headlessui/react';
 import { createGlobalState } from 'react-global-hooks';
 import { SquareDashed, X } from 'lucide-react';
 import classNames from 'classnames';
-import { BoundingBoxEditor, extractBoxes } from './BoundingBoxOverlay';
+import { BoundingBoxEditor, DrawShape, extractBoxes } from './BoundingBoxOverlay';
 import IdeogramCaptionSidebar, { isIdeogramCaption } from './IdeogramCaptionSidebar';
 import GroundedCaptionSidebar from './GroundedCaptionSidebar';
 import {
@@ -80,6 +80,7 @@ const PromptBoxEditorModal: React.FC = () => {
   const [savedCaption, setSavedCaption] = useState<string>('');
   const [selectedBoxIndex, setSelectedBoxIndex] = useState<number | null>(null);
   const [isDrawing, setIsDrawing] = useState<boolean>(false);
+  const [drawShape, setDrawShape] = useState<DrawShape>('box');
   const [showBoxes, setShowBoxes] = useState<boolean>(true);
   // grounded captions: the words the next drawn box is for
   const [wordSelection, setWordSelection] = useState<[number, number] | null>(null);
@@ -146,11 +147,11 @@ const PromptBoxEditorModal: React.FC = () => {
   );
 
   const handleBoxChange = useCallback(
-    (elementIndex: number, box: { y1: number; x1: number; y2: number; x2: number }) => {
+    (elementIndex: number, box: { y1: number; x1: number; y2: number; x2: number }, points?: number[]) => {
       if (isGrounded) {
         editGrounded(grounded => {
           const at = locateGroundedBox(grounded, elementIndex);
-          if (at) grounded.masks[at.mask].boxes[at.box] = [box.x1, box.y1, box.x2, box.y2];
+          if (at) grounded.masks[at.mask].boxes[at.box] = points ?? [box.x1, box.y1, box.x2, box.y2];
         });
         return;
       }
@@ -162,13 +163,13 @@ const PromptBoxEditorModal: React.FC = () => {
   );
 
   const handleCreateBox = useCallback(
-    (box: { y1: number; x1: number; y2: number; x2: number }) => {
+    (box: { y1: number; x1: number; y2: number; x2: number }, points?: number[]) => {
       let newIndex: any = null;
       if (isGrounded) {
-        // a drawn box belongs to the words selected in the sidebar
+        // a drawn box or polygon belongs to the words selected in the sidebar
         if (wordSelection) {
           newIndex = editGrounded(grounded =>
-            addGroundedBox(grounded, wordSelection[0], wordSelection[1], [box.x1, box.y1, box.x2, box.y2]),
+            addGroundedBox(grounded, wordSelection[0], wordSelection[1], points ?? [box.x1, box.y1, box.x2, box.y2]),
           );
         }
       } else {
@@ -231,6 +232,7 @@ const PromptBoxEditorModal: React.FC = () => {
                     boxes={editBoxes}
                     selectedIndex={selectedBoxIndex}
                     drawing={isDrawing}
+                    drawShape={isGrounded ? drawShape : 'box'}
                     onSelect={setSelectedBoxIndex}
                     onChangeBox={handleBoxChange}
                     onCreateBox={handleCreateBox}
@@ -303,9 +305,13 @@ const PromptBoxEditorModal: React.FC = () => {
                   onWordSelection={setWordSelection}
                   canDraw
                   isDrawing={isDrawing}
-                  onToggleDrawing={() => {
-                    setIsDrawing(d => !d);
-                    setShowBoxes(true);
+                  drawShape={drawShape}
+                  onDraw={shape => {
+                    setIsDrawing(shape != null);
+                    if (shape) {
+                      setDrawShape(shape);
+                      setShowBoxes(true);
+                    }
                   }}
                   onSave={apply}
                   isDirty={isDirty}

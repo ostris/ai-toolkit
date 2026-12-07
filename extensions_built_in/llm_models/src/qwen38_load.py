@@ -135,3 +135,50 @@ def dequantize_vision_tower(model: Qwen38ForConditionalGeneration, dtype: torch.
         setattr(parent, attr, lin)
         n += 1
     return n
+
+
+@torch.no_grad()
+def full_state_dict(model: Qwen38ForConditionalGeneration, dtype: torch.dtype) -> dict:
+    """The whole model as a plain checkpoint in the layout load_qwen38 reads: quantized
+    linears and int8 embedding tables dequantized to `dtype`, block-compile wrappers'
+    ``_orig_mod.`` key segment dropped, non-persistent buffers left out, and lm_head
+    omitted when the config ties it to the embedding table. Tensors land on the cpu."""
+    from toolkit.util.comfy_quant_import import ConvRotInt8Embedding, Int8Embedding
+
+    def clean(name: str) -> str:
+        name = name.replace("._orig_mod.", ".").replace("._orig_mod", "")
+        return name[len("_orig_mod.") :] if name.startswith("_orig_mod.") else name
+
+    def put(key: str, value: torch.Tensor):
+        value = value.detach()
+        if value.is_floating_point():
+            value = value.to(dtype)
+        if key in sd:
+            raise RuntimeError(f"Duplicate key while building the state dict: {key}")
+        sd[key] = value.to("cpu").contiguous()
+
+    sd = {}
+    done = []
+    for name, module in model.named_modules():
+        if any(name.startswith(p) for p in done):
+            continue
+        base = clean(name)
+        pre = f"{base}." if base else ""
+        if hasattr(module, "ostris_quantizer"):
+            put(f"{pre}weight", module.dequantize_weight())
+            if module.bias is not None:
+                put(f"{pre}bias", module.bias)
+            done.append(f"{name}.")
+            continue
+        if isinstance(module, (Int8Embedding, ConvRotInt8Embedding)):
+            put(f"{pre}weight", module.weight)
+            done.append(f"{name}.")
+            continue
+        for pname, prm in module.named_parameters(recurse=False):
+            put(f"{pre}{pname}", prm)
+        for bname, buf in module.named_buffers(recurse=False):
+            if bname not in module._non_persistent_buffers_set:
+                put(f"{pre}{bname}", buf)
+    if getattr(model.config, "tie_word_embeddings", False):
+        sd.pop("lm_head.weight", None)
+    return sd
