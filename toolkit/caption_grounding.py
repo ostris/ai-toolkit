@@ -44,6 +44,8 @@ Return only a JSON list on one line, with no markdown, one item per thing:
 BOX_SCALE = 1000
 # a box over this share of the image says nothing about where its words are
 FULL_IMAGE_AREA = 0.95
+# a box with a side under this is about one image token or less: buttons, far-off eyes
+MIN_BOX_SIDE = 30
 
 _NUMBER = r"\s*(-?\d+(?:\.\d+)?)\s*"
 _BOX_RE = re.compile(r'"bbox(?:_2d)?"\s*:\s*\[' + ",".join([_NUMBER] * 4) + r"\]")
@@ -112,8 +114,9 @@ def parse_grounding_response(text: str, caption: str) -> list:
     Every item is read on its own, from its opening brace: an answer cut off at the
     token limit or one broken item costs only that item, and items closed with the
     wrong bracket still count. Dropped: labels that are not words of the caption, boxes
-    without area, boxes over the whole image. Boxes are clamped to 0-1000 with their
-    corners put in order; boxes of the same range are merged into one entry.
+    with a side under MIN_BOX_SIDE, boxes over the whole image. Boxes are clamped to
+    0-1000 with their corners put in order; boxes of the same range are merged into
+    one entry.
     """
     plain_words = [_plain(word) for word in caption.split()]
     merged = {}
@@ -131,8 +134,8 @@ def parse_grounding_response(text: str, caption: str) -> list:
         x1, y1, x2, y2 = (min(max(round(float(value)), 0), BOX_SCALE) for value in box.groups())
         box = [min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)]
         kept = merged.setdefault(span, [])
-        area = (box[2] - box[0]) * (box[3] - box[1])
-        if 0 < area < FULL_IMAGE_AREA * BOX_SCALE * BOX_SCALE and box not in kept:
+        width, height = box[2] - box[0], box[3] - box[1]
+        if min(width, height) >= MIN_BOX_SIDE and width * height < FULL_IMAGE_AREA * BOX_SCALE * BOX_SCALE and box not in kept:
             kept.append(box)
     return [[[first, last], *boxes] for (first, last), boxes in merged.items() if boxes]
 
