@@ -387,15 +387,33 @@ class Qwen38LLM(BaseModel):
     def _load_sample_media(self, path: str):
         kind = _media_kind(path)
         if kind == KIND_IMAGE:
-            from PIL import Image
-
-            return kind, {"type": "image", "image": "x"}, {"images": [Image.open(path).convert("RGB")]}
+            return kind, {"type": "image", "image": "x"}, {"images": [self._open_image(path)]}
         from transformers.video_utils import load_video
 
         frames = load_video(path, fps=self.video_fps)
         if isinstance(frames, tuple):
             frames = frames[0]
         return kind, {"type": "video", "video": "x"}, {"videos": [frames], "fps": self.video_fps}
+
+    def _open_image(self, path: str):
+        """The image, already at the size the processor would resize it to when it is
+        larger: the processor's own resize of a many-megapixel image takes most of a
+        second on one core. A JPEG is decoded at a reduced scale to begin with."""
+        from PIL import Image
+        from transformers.models.qwen2_vl.image_processing_qwen2_vl import smart_resize
+
+        img = Image.open(path)
+        ip = self.processor.image_processor
+        try:
+            height, width = smart_resize(
+                img.height, img.width, factor=ip.patch_size * ip.merge_size, min_pixels=self.min_pixels, max_pixels=self.max_pixels
+            )
+        except (ValueError, AttributeError):
+            return img.convert("RGB")
+        if img.width * img.height <= 2 * width * height:
+            return img.convert("RGB")
+        img.draft("RGB", (width, height))
+        return img.convert("RGB").resize((width, height), Image.BICUBIC)
 
     def prepare_caption_inputs(self, media_path: Optional[str], instruction: Optional[str] = None, use_system_prompt: bool = True) -> dict:
         """CPU half of caption(): media decode + processor. Safe in a worker thread."""
@@ -416,6 +434,20 @@ class Qwen38LLM(BaseModel):
     @torch.no_grad()
     def generate_from_inputs(self, prepared: dict, max_new_tokens: Optional[int] = None, mtp_depth: Optional[int] = None) -> List[int]:
         """GPU half of caption(): vision tower, prefill and decode. Returns token ids."""
+        model = self.model
+        embeds, ids, position_ids, delta = self._prompt_inputs(prepared)
+        t0 = time.perf_counter()
+        out_ids = model.generator.generate(
+            embeds, ids, position_ids, delta,
+            max_new_tokens=self.max_new_tokens if max_new_tokens is None else max_new_tokens,
+            eos_ids=self._eos_ids, mtp_depth=self.mtp_depth if mtp_depth is None else mtp_depth,
+        )
+        self.last_generation_stats = dict(model.generator.last_stats, seconds=time.perf_counter() - t0, prompt_tokens=int(ids.shape[1]))
+        return out_ids
+
+    def _prompt_inputs(self, prepared: dict):
+        """Vision tower and embeddings of prepared inputs: inputs_embeds [1, T, H],
+        input_ids [1, T], position_ids [3, 1, T] and the rope delta."""
         if self.model.device == torch.device("cpu"):
             self.model.to(self.device_torch)
         kind, inputs = prepared["kind"], prepared["inputs"]
@@ -432,14 +464,38 @@ class Qwen38LLM(BaseModel):
             media = model.get_image_features(inputs["pixel_values_videos"].to(self.device_torch), video_grid)
         embeds = build_sequence_embeds(model, ids, media, [self._placeholder[KIND_IMAGE], self._placeholder[KIND_VIDEO]])
         position_ids, delta = model.get_rope_index(ids, types, image_grid_thw=image_grid, video_grid_thw=video_grid)
-        t0 = time.perf_counter()
-        out_ids = model.generator.generate(
-            embeds, ids[None], position_ids, delta,
-            max_new_tokens=self.max_new_tokens if max_new_tokens is None else max_new_tokens,
+        return embeds, ids[None], position_ids, delta
+
+    @torch.no_grad()
+    def generate_stream(self, prepared_iter, batch_size: int, max_new_tokens: Optional[int] = None, mtp_depth: Optional[int] = None):
+        """generate_from_inputs for many prepared inputs, batch_size of them decoding
+        together (src/qwen38_batch.py). prepared_iter is read as rows come free. Yields
+        (prepared, token ids) as each one ends, in no fixed order; an input whose vision
+        pass fails is yielded with its exception instead."""
+        from .src.qwen38_batch import Qwen38BatchGenerator
+
+        gen = getattr(self, "_batch_generator", None)
+        if gen is None or gen.batch != batch_size:
+            gen = self._batch_generator = Qwen38BatchGenerator(self.model, batch_size, use_cuda_graph=self.cuda_graph, draft_vocab=self.mtp_draft_vocab)
+        failed = []
+
+        def feed():
+            for prepared in prepared_iter:
+                try:
+                    yield (prepared, *self._prompt_inputs(prepared))
+                except Exception as e:
+                    failed.append((prepared, e))
+
+        stream = gen.generate_stream(
+            feed(), max_new_tokens=self.max_new_tokens if max_new_tokens is None else max_new_tokens,
             eos_ids=self._eos_ids, mtp_depth=self.mtp_depth if mtp_depth is None else mtp_depth,
         )
-        self.last_generation_stats = dict(model.generator.last_stats, seconds=time.perf_counter() - t0, prompt_tokens=int(ids.shape[0]))
-        return out_ids
+        for result in stream:
+            while failed:
+                yield failed.pop(0)
+            yield result
+        while failed:
+            yield failed.pop(0)
 
     def decode_text(self, out_ids: List[int]) -> str:
         text = self.tokenizer.decode(out_ids, skip_special_tokens=True)

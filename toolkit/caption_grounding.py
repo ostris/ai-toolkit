@@ -26,7 +26,11 @@ The prompt shows the caption with each word's position written before it and ask
 for the answer in the shape Qwen VL models are trained to ground in, with the caption
 words as the label: {"label": "3:small 4:brown 5:dog", "bbox_2d": [x1, y1, x2, y2]}.
 Models copy numbered words reliably; asked for bare positions they miscount, and
-asked for a shape of their own they break it.
+asked for a shape of their own they break it. A long label (a quoted passage) is
+written by its ends, "49:Test ... 60:Lineup!", so it does not use up the answer.
+
+A model trained for it is given the image and the caption with no instruction and
+answers in numbers only; ``parse_grounding_lines`` reads that answer.
 """
 
 import json
@@ -44,8 +48,9 @@ Return only a JSON list on one line, with no markdown, one item per thing:
 
 - label: the words that name the thing, copied from the caption, every word with its own number from the caption. Keep it short: the noun with its own adjectives, and nothing about what it wears, holds or does.
 - parts and clothing are their own items. "0:A 1:girl 2:in 3:a 4:yellow 5:shirt 6:with 7:blue 8:eyes" is three items: "0:A 1:girl" with the box of the whole girl, "3:a 4:yellow 5:shirt" with the box of the shirt, and "7:blue 8:eyes" with a box for each eye.
-- one item per thing. "two birds" or "a pair of gloves" is one item per bird or glove, with the same label and its own box.
-- text written in the image: the label is the quoted words, and the box encloses all of that text. A number or a line of text is one item, not one per character.
+- one item per thing. "two birds" or "a pair of gloves" is one item per bird or glove, with the same label and its own box. That holds up to eight of a thing: four shirts are four items. Only when there are more than eight of it (a crowd, rows of windows, a shelf of books) is it one item with one box around all of them, so no label is ever written more than eight times.
+- text written in the image: the label is the words the caption quotes it with, every word with its number like any other label, and the box encloses all of that text. A number or a line of text is one item, not one per character. Every piece of text the caption quotes or names (a title, a headline, a name, a date, a price, an address, a logo) gets an item, however small it is in the image.
+- a label of more than eight words is written as its first and last word with ... between them: "49:Test ... 60:Lineup!".
 - bbox_2d tightly encloses the whole visible thing.
 - only things the caption names. Something in the image that the caption has no words for gets no item, and a label is never made of words that are not in the caption.
 - leave out the place and the surroundings (room, street, landscape, sky, ground, weather), and words about style, quality, mood, lighting, time of day, and the image as a whole (photo, poster, painting).
@@ -53,15 +58,20 @@ Return only a JSON list on one line, with no markdown, one item per thing:
 
 BOX_SCALE = 1000
 # a box over this share of the image says nothing about where its words are
-FULL_IMAGE_AREA = 0.95
-# a box with a side under this is about one image token or less: buttons, far-off eyes
+FULL_IMAGE_AREA = 0.9
+# a box with both sides under this is about one image token or less: buttons, far-off eyes
 MIN_BOX_SIDE = 30
+# a line of text is long and thin: only a side under this makes a longer box too small
+MIN_THIN_SIDE = 10
+# the prompt's limit; a label with more boxes is a model stuck repeating it
+MAX_LABEL_BOXES = 8
 
 _NUMBER = r"\s*(-?\d+(?:\.\d+)?)\s*"
 # a label, or a box: any list of four numbers, with or without its key
 _EVENT_RE = re.compile(r'"label"\s*:\s*"((?:[^"\\]|\\.)*)"|\[' + ",".join([_NUMBER] * 4) + r"\]")
 # a label word, with its position when the model wrote one
 _LABEL_WORD_RE = re.compile(r"(?:(\d+):\s*)?(\S+)")
+_ELLIPSIS_RE = re.compile(r"\.\.\.|\u2026")
 
 
 def caption_from_file_text(text: str) -> str:
@@ -92,13 +102,23 @@ def _plain(word: str) -> str:
     return re.sub(r"\W+", "", word).lower() or word
 
 
-def _label_range(label: str, plain_words: list):
+def _label_range(label: str, plain_words: list, after: int = 0):
     """(first, last) of a label like '3:small 4:brown 5:dog', or None. The words say
     which caption words are meant and the numbers which occurrence of them: models
-    write a number one off more often than they miscopy a word."""
+    write a number one off more often than they miscopy a word. after: where the label
+    before this one starts, for a label with no numbers."""
     parts = [(int(number) if number else None, _plain(word)) for number, word in _LABEL_WORD_RE.findall(label)]
     if not parts:
         return None
+    if _ELLIPSIS_RE.search(label):
+        # a long label by its ends: '49:Test ... 54:Lineup!'
+        numbered = [(number, word) for number, word in parts if number is not None]
+        if len(numbered) < 2:
+            return None
+        (first, first_word), (last, last_word) = numbered[0], numbered[-1]
+        if not first < last < len(plain_words) or (plain_words[first] != first_word and plain_words[last] != last_word):
+            return None
+        return first, last
     wanted = [word for _, word in parts]
     size = len(wanted)
     # where the label would start, by each of its numbers
@@ -108,8 +128,10 @@ def _label_range(label: str, plain_words: list):
         first = min(found, key=lambda index: abs(index - starts[len(starts) // 2]))
         return first, first + size - 1
     if found:
-        # no number: only when the words are in the caption once
-        return (found[0], found[0] + size - 1) if len(found) == 1 else None
+        # no number: the words when they are in the caption once, else their next
+        # place in it (an answer goes through the caption in order)
+        first = found[0] if len(found) == 1 else next((index for index in found if index >= after), None)
+        return None if first is None else (first, first + size - 1)
     # a miscopied word: the numbers, when they are one run and most words fit
     numbers = [number for number, _ in parts]
     if None in numbers or numbers != list(range(numbers[0], numbers[0] + size)) or numbers[-1] >= len(plain_words):
@@ -126,15 +148,15 @@ def parse_grounding_response(text: str, caption: str) -> list:
     with a box). That reads every shape models give the items: closed with the wrong
     bracket, one label with many boxes, one object with the label and box keys
     repeated, cut off at the token limit. Dropped: labels that are not words of the
-    caption (with their boxes), boxes with a side under MIN_BOX_SIDE, boxes over the
-    whole image. Boxes are clamped to 0-1000 with their corners put in order; boxes of
+    caption (with their boxes), boxes that are too small, boxes over the whole image,
+    boxes of a range past its first MAX_LABEL_BOXES. Boxes are clamped to 0-1000 with their corners put in order; boxes of
     the same range are merged into one entry.
     """
     plain_words = [_plain(word) for word in caption.split()]
     events = [(match.group(1), match.groups()[1:]) for match in _EVENT_RE.finditer(text or "")]
     box_first = bool(events) and events[0][0] is None
     merged = {}
-    span, waiting = None, []
+    span, waiting, after = None, [], 0
     for label, numbers in events:
         if label is None and box_first:
             waiting.append(numbers)
@@ -146,18 +168,61 @@ def parse_grounding_response(text: str, caption: str) -> list:
                 label = json.loads(f'"{label}"')
             except json.JSONDecodeError:
                 pass
-            span = _label_range(label, plain_words)
+            span = _label_range(label, plain_words, after)
             boxes, waiting = waiting, []
         if span is None:
             continue
+        after = span[0]
         kept = merged.setdefault(span, [])
         for numbers in boxes:
             x1, y1, x2, y2 = (min(max(round(float(value)), 0), BOX_SCALE) for value in numbers)
             box = [min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)]
-            width, height = box[2] - box[0], box[3] - box[1]
-            if min(width, height) >= MIN_BOX_SIDE and width * height < FULL_IMAGE_AREA * BOX_SCALE * BOX_SCALE and box not in kept:
+            if _says_where(box) and box not in kept and len(kept) < MAX_LABEL_BOXES:
                 kept.append(box)
     return [[[first, last], *boxes] for (first, last), boxes in merged.items() if boxes]
+
+
+def _says_where(shape) -> bool:
+    """False for a shape that is too small (both sides under MIN_BOX_SIDE, or one
+    under MIN_THIN_SIDE) and for one over the whole image."""
+    x1, y1, x2, y2 = shape_bounds(shape)
+    if max(x2 - x1, y2 - y1) < MIN_BOX_SIDE or min(x2 - x1, y2 - y1) < MIN_THIN_SIDE:
+        return False
+    area = (x2 - x1) * (y2 - y1)
+    if len(shape) > 4:
+        xs, ys = shape[0::2], shape[1::2]
+        area = abs(sum(xs[index] * ys[index - 1] - xs[index - 1] * ys[index] for index in range(len(xs)))) / 2
+    return area < FULL_IMAGE_AREA * BOX_SCALE * BOX_SCALE
+
+
+def parse_grounding_lines(text: str, word_count: int) -> list:
+    """The answer of a model trained to ground in numbers only -> masks.
+
+        first last x1 y1 x2 y2 [x1 y1 x2 y2 ...]      the boxes of a word range
+        first last x1 y1,x2 y2,x3 y3[,x y ...]        one polygon of a word range
+
+    A line with a comma is one polygon, any other line the boxes of its range. Left
+    out: a line that is not a range of the caption's word_count words and a shape, a
+    box whose corners are not in order, a shape past 1000, a shape that is too small,
+    a shape over the whole image. The lines of one range are joined into one entry.
+    """
+    merged = {}
+    for line in (text or "").splitlines():
+        numbers = [int(number) for number in re.findall(r"\d+", line)]
+        if len(numbers) < 6:
+            continue
+        first, last = numbers[:2]
+        if "," in line:
+            points = numbers[2 : 2 + (len(numbers) - 2) // 2 * 2]
+            shapes = [points] if len(points) >= 6 and max(points) <= BOX_SCALE else []
+        else:
+            shapes = [numbers[start : start + 4] for start in range(2, len(numbers) - 3, 4)]
+            shapes = [box for box in shapes if box[0] < box[2] <= BOX_SCALE and box[1] < box[3] <= BOX_SCALE]
+        shapes = [shape for shape in shapes if _says_where(shape)]
+        if first <= last < word_count:
+            kept = merged.setdefault((first, last), [])
+            kept.extend(shape for shape in shapes if shape not in kept)
+    return [[[first, last], *shapes] for (first, last), shapes in merged.items() if shapes]
 
 
 def format_grounding_caption(caption: str, masks: list) -> str:
