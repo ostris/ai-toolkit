@@ -2683,6 +2683,10 @@ export const AI_TOOLKIT_UI_MODELS: ModelArch[] = [
       "config.process[0].model.qtype": ["convrot8", "qfloat8"],
       "config.process[0].model.quantize_te": [true, false],
       "config.process[0].model.qtype_te": ["convrot8", "qfloat8"],
+      "config.process[0].model.assistant_lora_path": [
+        "ostris/ideogram_4_training_adapter/ideogram46_training_adapter_v1.safetensors",
+        undefined,
+      ],
       "config.process[0].train.timestep_type": ["linear", "sigmoid"],
       "config.process[0].network.conv": [undefined, 16],
       "config.process[0].network.conv_alpha": [undefined, 16],
