@@ -255,15 +255,20 @@ class Ideogram4Model(BaseModel):
         del state_dict
         flush()
 
+        self._rebuild_rope(transformer)
+        return transformer
+
+    @staticmethod
+    def _rebuild_rope(transformer: Ideogram4Transformer2DModel):
         # inv_freq is a non-persistent buffer absent from the checkpoint; rebuild
         # it now that the module is off the meta device.
+        transformer_config = transformer.config
         head_dim = transformer_config.emb_dim // transformer_config.num_heads
         inv_freq = 1.0 / (
             transformer_config.rope_theta
             ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim)
         )
         transformer.rotary_emb.register_buffer("inv_freq", inv_freq, persistent=False)
-        return transformer
 
     def _post_load_transformer(self, transformer: Ideogram4Transformer2DModel):
         # quantize + offload + placement, all driven by model_config

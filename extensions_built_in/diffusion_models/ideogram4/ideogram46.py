@@ -11,7 +11,19 @@ from toolkit.advanced_prompt_embeds import AdvancedPromptEmbeds
 from toolkit.config_modules import GenerateImageConfig, ModelConfig, NetworkConfig
 from toolkit.lora_special import LoRASpecialNetwork
 
-from .ideogram4 import Ideogram4Model
+from toolkit.models.v2.vae.flux2_kl import AutoEncoder, convert_diffusers_state_dict
+from transformers import AutoTokenizer
+
+from .ideogram4 import HF_TOKEN, Ideogram4Model
+from .src.checkpoints46 import (
+    QWEN3_VL_8B_REPO,
+    Ideogram46TextEncoder,
+    comfy_text_encoder_file,
+    comfy_transformer_file,
+    comfy_vae_file,
+    is_comfy_source,
+    resolve_hub_file,
+)
 from .src.pipeline import pad_text_features, predict_velocity
 from .src.pipeline46 import (
     MAX_REFERENCE_TOKENS,
@@ -62,6 +74,70 @@ class Ideogram46Model(Ideogram4Model):
     # ------------------------------------------------------------------
     def _transformer_config(self, state_dict: dict) -> Ideogram4Config:
         return Ideogram4Transformer2DModel.aitk_config_from_state_dict(state_dict)
+
+    def _load_transformer(self, base: str):
+        if not is_comfy_source(base):
+            return super()._load_transformer(base)
+        self.print_and_status_update("Loading transformer")
+        qtype = self.model_config.qtype if self.model_config.quantize else None
+        path = comfy_transformer_file(
+            base, qtype=qtype, hf_token=HF_TOKEN, status_fn=self.print_and_status_update
+        )
+        self.print_and_status_update(f"  - transformer weights: {path}")
+        transformer = Ideogram4Transformer2DModel.load_model(
+            path, dtype=self.torch_dtype, qtype=qtype, quantize_on_load=False
+        )
+        self._rebuild_rope(transformer)
+        return transformer
+
+    def _load_text_encoder(self, base: str):
+        te_kwargs = self.component_load_kwargs("te")
+        te_path = self.model_config.model_kwargs.get("text_encoder_path")
+        if te_path is None and is_comfy_source(base):
+            te_path = comfy_text_encoder_file(
+                qtype=te_kwargs["qtype"],
+                hf_token=HF_TOKEN,
+                status_fn=self.print_and_status_update,
+            )
+        if te_path is None or not te_path.endswith(".safetensors"):
+            return super()._load_text_encoder(base)
+        te_path = resolve_hub_file(
+            te_path, hf_token=HF_TOKEN, status_fn=self.print_and_status_update
+        )
+        self.print_and_status_update(f"Loading Qwen3-VL text encoder from {te_path}")
+        tokenizer = AutoTokenizer.from_pretrained(QWEN3_VL_8B_REPO, token=HF_TOKEN)
+        text_encoder = Ideogram46TextEncoder.load_model(
+            te_path,
+            dtype=te_kwargs["dtype"],
+            config_path=QWEN3_VL_8B_REPO,
+            subfolder="",
+            qtype=te_kwargs["qtype"],
+            quantize_on_load=False,
+            use_comfy_weights=False,
+        )
+        text_encoder.eval()
+        text_encoder.requires_grad_(False)
+        return tokenizer, text_encoder
+
+    def _load_vae(self, base: str):
+        if not is_comfy_source(base):
+            return super()._load_vae(base)
+        self.print_and_status_update("Loading VAE")
+        path = self.model_config.vae_path
+        if path is None:
+            path = comfy_vae_file(
+                hf_token=HF_TOKEN, status_fn=self.print_and_status_update
+            )
+        elif not os.path.exists(path):
+            path = resolve_hub_file(
+                path, hf_token=HF_TOKEN, status_fn=self.print_and_status_update
+            )
+        state_dict = load_file(path)
+        if any(k.startswith("encoder.down_blocks.") for k in state_dict):
+            state_dict = convert_diffusers_state_dict(state_dict)
+        vae = AutoEncoder.load_from_state_dict(state_dict, self.vae_torch_dtype)
+        vae.to(self.vae_device_torch, dtype=self.torch_dtype)
+        return vae.eval().requires_grad_(False)
 
     def _post_load_transformer(self, transformer: Ideogram4Transformer2DModel):
         load_kwargs = self.component_load_kwargs("transformer")
