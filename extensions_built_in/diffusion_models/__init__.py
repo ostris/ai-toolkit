@@ -16,7 +16,7 @@ from .nucleus_image import NucleusImageModel
 from .hidream.hidream_o1_model import HidreamO1Model
 from .z_image.z_image_l2p_model import ZImageL2PModel
 from .anima import AnimaModel
-from .ideogram4 import Ideogram4Model
+from .ideogram4 import Ideogram4Model, Ideogram46Model
 from .prx_pixel_t2i import PRXPixelT2IModel
 from .krea2 import Krea2Model
 from .iris3b import Iris3BModel
@@ -66,6 +66,7 @@ AI_TOOLKIT_MODELS = [
     ZImageL2PModel,
     AnimaModel,
     Ideogram4Model,
+    Ideogram46Model,
     PRXPixelT2IModel,
     Krea2Model,
     Iris3BModel,

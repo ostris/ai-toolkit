@@ -73,6 +73,13 @@ MODEL_TESTS = {
         "model": {"name_or_path": "ideogram-ai/ideogram-4-fp8", "quantize": True, "quantize_te": True},
         "sample": {"width": 512, "height": 512, "num_inference_steps": 25, "guidance_scale": 4.0, "seed": 42},
     },
+    "ideogram4.6": {
+        "model": {"name_or_path": "ideogram-ai/Ideogram-4.6-dev", "quantize": True, "qtype": "convrot8", "quantize_te": True, "qtype_te": "convrot8"},
+        # CFG-free 12-step distill. One arch: the control image exercises the
+        # reference path, which plain t2i is a subset of
+        "sample": {"width": 512, "height": 512, "num_inference_steps": 12, "guidance_scale": 1.0, "seed": 42},
+        "needs_control_image": True,
+    },
     "hidream_o1": {
         "model": {"name_or_path": "HiDream-ai/HiDream-O1-Image", "quantize": True, "quantize_te": True},
         "sample": {"width": 512, "height": 512, "num_inference_steps": 28, "guidance_scale": 5.0, "seed": 42},

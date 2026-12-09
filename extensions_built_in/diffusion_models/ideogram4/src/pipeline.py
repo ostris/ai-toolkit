@@ -18,6 +18,7 @@ from transformers.masking_utils import create_causal_mask
 
 from .transformer import (
     IMAGE_POSITION_OFFSET,
+    INPUT_IMAGE_LATENT_INDICATOR,
     LLM_TOKEN_INDICATOR,
     OUTPUT_IMAGE_INDICATOR,
     QWEN3_VL_ACTIVATION_LAYERS,
@@ -49,8 +50,12 @@ def get_ideogram4_sigmas(
     mu: float = 0.0,
     std: float = 1.75,
     device: Optional[torch.device] = None,
+    alpha: float = 0.5,
 ) -> torch.Tensor:
-    """Build the resolution-aware sigma schedule used by ComfyUI/Ideogram."""
+    """Build the resolution-aware sigma schedule used by ComfyUI/Ideogram.
+
+    ``alpha`` is the strength of the resolution shift of the mean (0.5 for
+    Ideogram 4, 0.25 for the Ideogram 4.6 preset)."""
     if num_steps < 1:
         raise ValueError("num_steps must be at least 1")
     if width < 1 or height < 1:
@@ -58,7 +63,7 @@ def get_ideogram4_sigmas(
     if std <= 0:
         raise ValueError("std must be positive")
 
-    mean = mu + 0.5 * math.log((width * height) / (512 * 512))
+    mean = mu + alpha * math.log((width * height) / (512 * 512))
     u = torch.linspace(0.0, 1.0, num_steps + 1, dtype=torch.float64)
     sigmas = (1.0 - _logit_normal_schedule(u, mean, std)).flip(0)
     sigmas[-1] = 0.0
@@ -189,14 +194,49 @@ def pad_text_features(
     return features, mask
 
 
+def reference_position_ids(
+    grids: List[tuple[int, int]],
+    start_position: int,
+    device: Optional[torch.device] = None,
+) -> torch.Tensor:
+    """(t, h, w) positions for one sample's reference tokens (Ideogram 4.6).
+
+    Qwen-VL mRoPE over ``[vision_start, image tokens] * num_images``: each
+    reference grid starts one position past the previous reference's block, and
+    the run is translated so the first reference lands on ``start_position``
+    (right after the sample's text positions).
+    """
+    blocks = []
+    next_start = 0
+    for grid_h, grid_w in grids:
+        offset = next_start + 1
+        h_idx = torch.arange(grid_h, device=device).view(-1, 1).expand(grid_h, grid_w)
+        w_idx = torch.arange(grid_w, device=device).view(1, -1).expand(grid_h, grid_w)
+        h_idx, w_idx = h_idx.reshape(-1), w_idx.reshape(-1)
+        blocks.append(
+            torch.stack([torch.zeros_like(h_idx), h_idx, w_idx], dim=1) + offset
+        )
+        next_start = offset + max(grid_h, grid_w)
+    position_ids = torch.cat(blocks, dim=0)
+    return position_ids - int(position_ids.min()) + start_position
+
+
 def predict_velocity(
     transformer: Ideogram4Transformer2DModel,
     latents: torch.Tensor,  # (B, 128, gh, gw)
     t: torch.Tensor,  # (B,) toolkit flow time in [0, 1] (1 = pure noise)
     llm_features: torch.Tensor,  # (B, Lt, llm_dim)
     text_mask: torch.Tensor,  # (B, Lt) 1 for real text tokens
+    ref_tokens: Optional[List[Optional[torch.Tensor]]] = None,
+    ref_grids: Optional[List[List[tuple[int, int]]]] = None,
 ) -> torch.Tensor:
-    """Run the transformer on the packed [text | image] sequence.
+    """Run the transformer on the packed [text | references | image] sequence.
+
+    ``ref_tokens`` (Ideogram 4.6 only) holds one ``(N_i, ref_dim)`` tensor of
+    clean reference latent tokens per sample (None / empty for a sample without
+    references) and ``ref_grids`` the ``(grid_h, grid_w)`` of each of that
+    sample's references, in order. Samples with fewer reference tokens are
+    padded into their own segment, like text padding.
 
     ``t`` is in the ai-toolkit flow-matching convention: ``t=1`` is pure noise,
     ``t=0`` is clean, and the returned velocity is ``noise - clean`` (matching the
@@ -210,7 +250,13 @@ def predict_velocity(
     b, c, gh, gw = latents.shape
     num_image_tokens = gh * gw
     num_text_tokens = llm_features.shape[1]
-    seq_len = num_text_tokens + num_image_tokens
+    ref_counts = [0] * b
+    if ref_tokens is not None:
+        ref_counts = [0 if r is None else r.shape[0] for r in ref_tokens]
+    num_ref_tokens = max(ref_counts)
+    # conditioning region: [text | references]
+    cond_len = num_text_tokens + num_ref_tokens
+    seq_len = cond_len + num_image_tokens
 
     # image latents -> tokens (row-major: h outer, w inner)
     image_tokens = latents.permute(0, 2, 3, 1).reshape(b, num_image_tokens, c)
@@ -220,22 +266,22 @@ def predict_velocity(
     text_mask_bool = text_mask.to(device) > 0
     text_mask_long = text_mask_bool.long()
 
-    # noise tokens: text region is zeroed (masked out anyway)
+    # noise tokens: conditioning region is zeroed (masked out anyway)
     x = torch.cat(
         [
-            torch.zeros(b, num_text_tokens, c, device=device, dtype=image_tokens.dtype),
+            torch.zeros(b, cond_len, c, device=device, dtype=image_tokens.dtype),
             image_tokens,
         ],
         dim=1,
     )
 
-    # llm features: image region is zero
+    # llm features: reference + image region is zero
     llm_full = torch.cat(
         [
             llm_features,
             torch.zeros(
                 b,
-                num_image_tokens,
+                num_ref_tokens + num_image_tokens,
                 llm_features.shape[-1],
                 device=device,
                 dtype=llm_features.dtype,
@@ -247,7 +293,7 @@ def predict_velocity(
     # indicator: real text -> 3, image -> 2, text pad -> 0
     indicator = torch.zeros(b, seq_len, dtype=torch.long, device=device)
     indicator[:, :num_text_tokens] = text_mask_long * LLM_TOKEN_INDICATOR
-    indicator[:, num_text_tokens:] = OUTPUT_IMAGE_INDICATOR
+    indicator[:, cond_len:] = OUTPUT_IMAGE_INDICATOR
 
     # segment ids: real text + image -> 1, text pad -> -1 (its own padding segment)
     segment_ids = torch.ones(b, seq_len, dtype=torch.long, device=device)
@@ -268,7 +314,28 @@ def predict_velocity(
     image_pos = torch.stack([t_idx, h_idx, w_idx], dim=1) + IMAGE_POSITION_OFFSET
     image_pos_3d = image_pos.unsqueeze(0).expand(b, -1, -1)
 
-    position_ids = torch.cat([text_pos_3d, image_pos_3d], dim=1)
+    ref_pos_3d = torch.zeros(b, num_ref_tokens, 3, dtype=torch.long, device=device)
+    position_ids = torch.cat([text_pos_3d, ref_pos_3d, image_pos_3d], dim=1)
+
+    # references: clean latent tokens right after the text, positioned from the
+    # sample's own text length; short samples leave a padding segment
+    ref_latents = None
+    if num_ref_tokens > 0:
+        ref_latents = torch.zeros(
+            b, seq_len, ref_tokens[ref_counts.index(num_ref_tokens)].shape[-1],
+            device=device, dtype=image_tokens.dtype,
+        )
+        num_real_text = text_mask_long.sum(dim=-1)
+        for i, n in enumerate(ref_counts):
+            segment_ids[i, num_text_tokens + n : cond_len] = SEQUENCE_PADDING_INDICATOR
+            if n == 0:
+                continue
+            ref_slice = slice(num_text_tokens, num_text_tokens + n)
+            ref_latents[i, ref_slice] = ref_tokens[i].to(device, ref_latents.dtype)
+            indicator[i, ref_slice] = INPUT_IMAGE_LATENT_INDICATOR
+            position_ids[i, ref_slice] = reference_position_ids(
+                ref_grids[i], int(num_real_text[i]), device=device
+            )
 
     # Flip into the model's time convention (t=1 -> clean).
     model_t = 1.0 - t
@@ -280,9 +347,10 @@ def predict_velocity(
         position_ids=position_ids,
         segment_ids=segment_ids,
         indicator=indicator,
+        **({} if ref_latents is None else {"ref_latents": ref_latents}),
     )
 
-    image_velocity = out[:, num_text_tokens:]  # (B, Li, 128)
+    image_velocity = out[:, cond_len:]  # (B, Li, 128)
     image_velocity = image_velocity.reshape(b, gh, gw, c).permute(0, 3, 1, 2)
     # Model predicts clean - noise; negate to return toolkit velocity (noise - clean).
     return -image_velocity
