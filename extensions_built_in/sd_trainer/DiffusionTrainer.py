@@ -13,6 +13,9 @@ from toolkit.print import print_acc
 
 AITK_Status = Literal["running", "stopped", "error", "completed"]
 
+# seconds between step counts written to the UI's database
+STEP_UPDATE_SECONDS = 5.0
+
 
 class DiffusionTrainer(SDTrainer):
     def __init__(self, process_id: int, job, config: OrderedDict, **kwargs):
@@ -261,10 +264,17 @@ class DiffusionTrainer(SDTrainer):
 
         await self._execute_db_operation(_do_update)
 
-    def update_step(self):
-        """Non-blocking update of the step count."""
-        if self.accelerator.is_main_process and self.is_ui_trainer:
-            self._run_async_operation(self._update_key("step", self.step_num))
+    def update_step(self, force: bool = False):
+        """The step count to the UI's database, at most once every STEP_UPDATE_SECONDS: each
+        write is a commit, which can wait a second on the disk. force writes it now."""
+        if not (self.accelerator.is_main_process and self.is_ui_trainer):
+            return
+        now = time.monotonic()
+        last = getattr(self, "_last_step_update", None)
+        if not force and last is not None and now - last < STEP_UPDATE_SECONDS:
+            return
+        self._last_step_update = now
+        self._run_async_operation(self._update_key("step", self.step_num))
 
     def update_db_key(self, key, value):
         """Non-blocking update a key in the database."""
@@ -363,6 +373,7 @@ class DiffusionTrainer(SDTrainer):
     def done_hook(self):
         super(DiffusionTrainer, self).done_hook()
         if self.is_ui_trainer:
+            self.update_step(force=True)
             self.update_status("completed", "Training completed")
             # Wait for all async operations to finish before shutting down
             asyncio.run(self.wait_for_all_async())

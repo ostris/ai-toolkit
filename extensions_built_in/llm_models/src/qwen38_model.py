@@ -119,7 +119,7 @@ class InterleavedMRope(nn.Module):
 class DecodeCtx:
     """Per-forward decode context: where the M new tokens live in the caches."""
 
-    pos_idx: torch.Tensor  # [M] int64 device: cache slots of the new tokens
+    pos_idx: torch.Tensor  # [M] int64 device: cache slots of the new tokens ([B, M]: each row its own)
     qpos: torch.Tensor  # [M] int64 device: absolute position of each query (for the causal mask)
     cos: torch.Tensor  # [B, M, R]
     sin: torch.Tensor
@@ -291,23 +291,28 @@ class GatedDeltaNet(nn.Module):
         q, k, v, a_raw, b_raw, mixed = cache.spec
         full = torch.cat([cache.conv, mixed.transpose(1, 2)], dim=-1)  # [B, C, ks-1+M]
         beta, g = self._gates(a_raw, b_raw)
-        keep_h = keep.view(1, -1, 1).to(g.dtype)
+        # keep [M] and a scalar accepted, or per row [B, M] and [B]
+        keep_h = keep.reshape(-1, keep.shape[-1], 1).to(g.dtype)
         _, final = _fla()[2](
             q, k, v, g=g * keep_h, beta=beta * keep_h.to(beta.dtype), initial_state=cache.rec,
             output_final_state=True, use_qk_l2norm_in_kernel=True,
         )
         cache.rec.copy_(final)
         ks = self.conv_kernel_size - 1
-        idx = accepted.view(1) + 1 + torch.arange(ks, device=full.device)
-        cache.conv.copy_(full.index_select(-1, idx))
+        idx = accepted.view(-1, 1) + 1 + torch.arange(ks, device=full.device)
+        if keep.dim() == 2:
+            cache.conv.copy_(full.gather(-1, idx[:, None, :].expand(-1, full.shape[1], -1)))
+        else:
+            cache.conv.copy_(full.index_select(-1, idx[0]))
         cache.spec = None
 
 
 def decode_attention(q, k_cache, v_cache, qpos, scale, min_key: int = 0):
     """Single-step GQA attention of M queries against the whole static cache.
-    q [B,Hq,M,D]; caches [B,Hk,L,D]; qpos [M] absolute positions. Scores in fp32
-    straight from the bf16 GEMM (sink logits overflow a bf16 score tensor)."""
-    if decode_attention_fused_ok(q, k_cache):
+    q [B,Hq,M,D]; caches [B,Hk,L,D]; qpos [M] absolute positions, or [B, M] when each
+    row has its own. Scores in fp32 straight from the bf16 GEMM (sink logits overflow a
+    bf16 score tensor)."""
+    if qpos.dim() == 1 and decode_attention_fused_ok(q, k_cache):
         return _decode_attn_op(q, k_cache, v_cache, qpos, scale, min_key)
     b, hq, m, d = q.shape
     hk, L = k_cache.shape[1], k_cache.shape[2]
@@ -316,10 +321,11 @@ def decode_attention(q, k_cache, v_cache, qpos, scale, min_key: int = 0):
     kT = k_cache.reshape(b * hk, L, d).transpose(-1, -2)
     scores = torch.bmm(qg, kT, out_dtype=torch.float32).view(b * hk, g, m, L) * scale
     keys = torch.arange(L, device=q.device)
-    allowed = keys[None, :] <= qpos[:, None]  # [M, L]
+    allowed = keys <= qpos[..., None]  # [M, L] or [B, M, L]
     if min_key > 0:
-        allowed = allowed & (keys[None, :] >= min_key)
-    scores = scores.masked_fill(~allowed[None, None], float("-inf"))
+        allowed = allowed & (keys >= min_key)
+    blocked = ~allowed[None, None] if qpos.dim() == 1 else ~allowed.repeat_interleave(hk, dim=0)[:, None]
+    scores = scores.masked_fill(blocked, float("-inf"))
     probs = torch.softmax(scores, dim=-1).to(q.dtype).view(b * hk, g * m, L)
     out = torch.bmm(probs, v_cache.reshape(b * hk, L, d))  # [B*hk, g*m, d]
     return out.view(b, hk, g, m, d).reshape(b, hq, m, d)
@@ -361,8 +367,13 @@ class GatedAttention(nn.Module):
                 cache.v[:, :, start : start + t].copy_(v)
             o = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True, scale=self.scaling)
         else:
-            cache.k.index_copy_(2, ctx.pos_idx, k)
-            cache.v.index_copy_(2, ctx.pos_idx, v)
+            if ctx.pos_idx.dim() == 2:
+                slots = ctx.pos_idx[:, None, :, None].expand_as(k)
+                cache.k.scatter_(2, slots, k)
+                cache.v.scatter_(2, slots, v)
+            else:
+                cache.k.index_copy_(2, ctx.pos_idx, k)
+                cache.v.index_copy_(2, ctx.pos_idx, v)
             o = decode_attention(q, cache.k, cache.v, ctx.qpos, self.scaling, ctx.min_key)
         o = o.transpose(1, 2).reshape(b, t, -1) * torch.sigmoid(gate)
         return self.o_proj(o)

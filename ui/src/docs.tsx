@@ -474,6 +474,26 @@ const docs: { [key: string]: ConfigDoc } = {
       </>
     ),
   },
+  'config.process[0].caption.ground_again': {
+    title: 'Ground Again',
+    description: (
+      <>
+        Off: an image that already has a boxes file is skipped, so a run only grounds the ones that are not grounded
+        yet. On: every image with a caption is grounded again and its boxes file is replaced.
+        <br />
+        <br />
+        This captioner never writes captions. For <code>/data/img01.webp</code> and Caption Extension{' '}
+        <code>txt</code> it reads the caption in <code>/data/img01.txt</code> and writes{' '}
+        <code>/data/img01.boxes.txt</code> next to it. An image with no caption, or an empty one, is left out.
+        <br />
+        <br />
+        The model is Ostris Caption Grounding 2B, downloaded to the models folder on first use. It is shown the image
+        at up to 1024 x 1024 pixels and the caption with each word&apos;s position written before it (
+        <code>0:A 1:blue 2:bird</code>), and answers in numbers only. A custom path can be another Qwen3.5 or
+        Qwen3.8 27B model trained the same way; a stock model will not answer in the format this reads.
+      </>
+    ),
+  },
 };
 
 export const getDoc = (key: string | null | undefined): ConfigDoc | null => {

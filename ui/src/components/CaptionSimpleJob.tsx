@@ -284,7 +284,8 @@ const CaptionSimpleJob: React.FC<Props> = ({ jobConfig, setJobConfig, gpuIDs, se
               onChange={value => setJobConfig(value, 'config.process[0].caption.low_vram')}
             />
             <Checkbox
-              label="Recaption"
+              label={selectedCaptionOption?.recaptionLabel || 'Recaption'}
+              docKey={selectedCaptionOption?.recaptionLabel ? 'config.process[0].caption.ground_again' : undefined}
               checked={jobConfig.config.process[0].caption.recaption}
               onChange={value => setJobConfig(value, 'config.process[0].caption.recaption')}
             />

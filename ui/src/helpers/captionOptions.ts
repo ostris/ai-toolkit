@@ -13,6 +13,8 @@ export interface CaptionOption {
     supportsLoras?: boolean;
     // compile is a no-op for this captioner (its decode is already CUDA-graphed)
     noCompile?: boolean;
+    // label of the Recaption checkbox when the captioner writes something other than captions
+    recaptionLabel?: string;
     // LoRAs published for this model, offered in the LoRA browser alongside
     // local files. Paths are 'org/repo/path_to/file.safetensors'; the captioner
     // searches the models folder for the file before downloading it to loras/.
@@ -302,6 +304,30 @@ export const captionerTypes: CaptionOption[] = [
             'caption.cuda_graph',
             'caption.vision_bf16',
         ],
+    },
+    {
+        // grounds the captions a dataset already has; a custom path can be any Qwen3.5 / Qwen3.8 trained for it
+        name: 'CaptionGrounding',
+        label: 'Caption Grounding',
+        group: 'image',
+        supportsLoras: true,
+        noCompile: true,
+        recaptionLabel: 'Ground Again',
+        defaults: {
+            'config.process[0].caption.loras': [[], undefined],
+            'config.process[0].caption.model_name_or_path': ['ostris/caption_grounding_2B/ostris_caption_grounding_2B.safetensors', defaultNameOrPath],
+            'config.process[0].caption.extensions': [extensionsImage, defaultExtensions],
+            // a 4.5 GB bf16 file: runs as trained unless a quantization is picked
+            'config.process[0].caption.quantize': [false, true],
+            'config.process[0].caption.qtype': ['convrot8', defaultQtype],
+            'config.process[0].caption.compile': [false, false],
+            // images decoded together: one decode step costs about the same for 16 as for 1
+            'config.process[0].caption.batch_size': [16, undefined],
+        },
+        name_or_path_options: [
+            { value: 'ostris/caption_grounding_2B/ostris_caption_grounding_2B.safetensors', label: 'Ostris Caption Grounding 2B' },
+        ],
+        additionalSections: ['caption.batch_size'],
     },
     {
         name: 'Qwen38Captioner',
