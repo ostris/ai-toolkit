@@ -19,13 +19,17 @@ again. An image nothing is found in gets an empty boxes file, so it counts as do
 batch_size images are decoded together (extensions_built_in/llm_models, generate_stream):
 one decode step reads all the weights whatever the number of images in it."""
 
+import asyncio
 import concurrent.futures
 import os
+import threading
+import time
 import traceback
 from collections import deque
 
 from toolkit.caption_grounding import boxes_path, number_caption_words, parse_grounding_lines
 
+from .BaseCaptioner import STEP_UPDATE_SECONDS
 from .Qwen38Captioner import Qwen38CaptionConfig, Qwen38Captioner
 
 # polygon answers run to a few thousand tokens; box answers stop far short of this
@@ -102,6 +106,16 @@ class CaptionGroundingCaptioner(Qwen38Captioner):
             answer = answer.rpartition("\n")[0]
         item["masks"] = parse_grounding_lines(answer, len(item["caption"].split()))
 
+    def _sync_ui(self, step: int):
+        """The step count to the UI's database, and a look at its stop flags. On its own
+        thread: a commit can wait a second on the disk, and the GPU waits with it."""
+        try:
+            asyncio.run(self._update_key("step", step))
+            if self.should_stop() or self.should_return_to_queue():
+                self._stop_seen = True
+        except Exception as e:
+            print(f"[AITK] Step update failed: {e}")
+
     def run_caption_loop(self):
         """Worker threads preprocess files ahead of the GPU, which decodes batch_size of
         them at a time: a finished image's row goes to the next one."""
@@ -113,10 +127,20 @@ class CaptionGroundingCaptioner(Qwen38Captioner):
         pbar = tqdm_mod.tqdm(total=len(self.file_paths), desc="Grounding captions", unit="file", smoothing=0.3)
         workers = max(1, int(self.caption_config.num_workers))
 
+        self._stop_seen = False
+        sync = {"at": 0.0, "thread": None}
+
         def finish():
             self.step_num += 1
-            self.update_step()
             pbar.update(1)
+            now = time.monotonic()
+            if not self.is_ui_captioner or now - sync["at"] < STEP_UPDATE_SECONDS:
+                return
+            if sync["thread"] is not None and sync["thread"].is_alive():
+                return
+            sync["at"] = now
+            sync["thread"] = threading.Thread(target=self._sync_ui, args=(self.step_num,), daemon=True)
+            sync["thread"].start()
 
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
 
@@ -152,10 +176,12 @@ class CaptionGroundingCaptioner(Qwen38Captioner):
                     print(f"Error captioning {item['file']}: {e}")
                     traceback.print_exc()
                 finish()
-                if self.is_ui_captioner:
+                if self._stop_seen:
+                    # raises, as it does in the one-file loop
                     self.maybe_stop()
-                    if self.is_stopping:
-                        break
+            if sync["thread"] is not None:
+                # the caller writes the last step after this
+                sync["thread"].join()
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
             pbar.close()
