@@ -347,7 +347,11 @@ class ZImageModel(BaseModel):
         return noise_pred
 
     def get_prompt_embeds(self, prompt: str) -> PromptEmbeds:
-        if self.pipeline.text_encoder.device != self.device_torch:
+        # compare device types: device_torch comes from accelerator.device ("cuda", no
+        # index) while the module reports "cuda:0", so a full compare always differs and
+        # re-runs .to() on every prompt, which fails on quantized (quanto/torchao) weights
+        # with "_apply(): Couldn't swap ...weight" (ostris/ai-toolkit#1127)
+        if self.pipeline.text_encoder.device.type != self.device_torch.type:
             self.pipeline.text_encoder.to(self.device_torch)
 
         prompt_embeds, _ = self.pipeline.encode_prompt(
