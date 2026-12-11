@@ -447,7 +447,12 @@ class SystemMonitor {
         this.nvFlushTimer = null;
       }
       if (!this.nvUnavailable && !this.nvOneShotMode) {
-        setTimeout(() => this.startNvLoop(), 5000);
+        if (!this.nvEverGotLine) {
+          console.warn('Monitor: nvidia-smi loop exited without output, falling back to one-shot mode');
+          this.nvOneShotMode = true;
+        } else {
+          setTimeout(() => this.startNvLoop(), 5000);
+        }
       }
     });
   }
