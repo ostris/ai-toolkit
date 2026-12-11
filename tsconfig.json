@@ -23,6 +23,10 @@
     "extensions/*/ui.tsx",
     "extensions/*/ui.ts",
     "extensions_built_in/*/ui.tsx",
-    "extensions_built_in/*/ui.ts"
+    "extensions_built_in/*/ui.ts",
+    "extensions/*/plugin.tsx",
+    "extensions/*/plugin.ts",
+    "extensions_built_in/*/plugin.tsx",
+    "extensions_built_in/*/plugin.ts"
   ]
 }

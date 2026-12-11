@@ -7,12 +7,16 @@
 // next page load without a rebuild. Transpiled with the SWC that ships inside
 // Next (native binding, all platforms); evaluation happens in the browser,
 // see src/extensions/modelArchs.ts.
+//
+// The same goes for `plugin.tsx`, a package's tab on the job page, see
+// src/extensions/jobPlugins.ts.
 import fs from 'fs';
 import path from 'path';
 import { TOOLKIT_ROOT } from '@/paths';
 
 const EXTENSION_DIRS = ['extensions_built_in', 'extensions'];
-const UI_FILE_NAMES = ['ui.tsx', 'ui.ts', 'ui.jsx', 'ui.js'];
+type ModuleKind = 'ui' | 'plugin';
+const FILE_EXTENSIONS = ['tsx', 'ts', 'jsx', 'js'];
 
 export interface ExtensionUiModule {
   id: string; // "<dir>/<package>"
@@ -27,7 +31,10 @@ export interface ExtensionUiError {
   error: string;
 }
 
-const cache = new Map<string, ExtensionUiModule>();
+const caches: { [kind in ModuleKind]: Map<string, ExtensionUiModule> } = {
+  ui: new Map(),
+  plugin: new Map(),
+};
 
 // the swc binding is a native module resolved at runtime, outside the bundler
 // graph. webpack rewrites a statically imported createRequire whose base path
@@ -62,9 +69,9 @@ const transpile = async (file: string, source: string): Promise<string> => {
   return out.code as string;
 };
 
-const findUiFile = (pkgDir: string): string | null => {
-  for (const name of UI_FILE_NAMES) {
-    const file = path.join(pkgDir, name);
+const findFile = (pkgDir: string, kind: ModuleKind): string | null => {
+  for (const ext of FILE_EXTENSIONS) {
+    const file = path.join(pkgDir, `${kind}.${ext}`);
     try {
       if (fs.statSync(file).isFile()) return file;
     } catch {
@@ -74,11 +81,13 @@ const findUiFile = (pkgDir: string): string | null => {
   return null;
 };
 
-/** All extension UI modules, built-ins first, packages sorted by name. */
-export const listExtensionUiModules = async (): Promise<{
+const listModules = async (
+  kind: ModuleKind,
+): Promise<{
   modules: ExtensionUiModule[];
   errors: ExtensionUiError[];
 }> => {
+  const cache = caches[kind];
   const modules: ExtensionUiModule[] = [];
   const errors: ExtensionUiError[] = [];
   const seen = new Set<string>();
@@ -95,7 +104,7 @@ export const listExtensionUiModules = async (): Promise<{
       .map(e => e.name)
       .sort();
     for (const pkg of pkgs) {
-      const file = findUiFile(path.join(root, pkg));
+      const file = findFile(path.join(root, pkg), kind);
       if (!file) continue;
       const id = `${dir}/${pkg}`;
       seen.add(id);
@@ -120,3 +129,9 @@ export const listExtensionUiModules = async (): Promise<{
   for (const id of cache.keys()) if (!seen.has(id)) cache.delete(id);
   return { modules, errors };
 };
+
+/** All extension UI modules, built-ins first, packages sorted by name. */
+export const listExtensionUiModules = () => listModules('ui');
+
+/** All extension job page plugins (plugin.tsx), same order. */
+export const listExtensionPluginModules = () => listModules('plugin');
