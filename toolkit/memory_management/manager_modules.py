@@ -118,6 +118,10 @@ def _release_backward_weight_slot(state, idx):
     state["bwd_slot_free"][idx].record()
 
 
+def _read_on_accumulate(param):
+    return param.grad is not None or bool(getattr(param, "_post_accumulate_grad_hooks", None))
+
+
 def _stage_grads_to_cpu(state, idx, grad_w_gpu, grad_b_gpu, weight_cpu, bias_cpu):
     """Copy freshly-computed device grads (in staging slot idx) to CPU on the
     grad stream, overlapping the next H2D. Returns (grad_w_cpu, grad_b_cpu).
@@ -128,7 +132,9 @@ def _stage_grads_to_cpu(state, idx, grad_w_gpu, grad_b_gpu, weight_cpu, bias_cpu
     the optimizer/clip path does so via sync_grad_transfers(). The one host
     read we can't defer is grad accumulation: when the param already holds a
     .grad, AccumulateGrad does `grad += returned` on the engine thread the
-    moment backward returns, so block here until the copy has landed."""
+    moment backward returns, so block here until the copy has landed. A
+    post-accumulate hook on the param (fused optimizer step, stochastic grad
+    accumulation) reads the grad at that same moment, so it blocks too."""
     gs = state["transfer_grad_stream"]
     state["grad_compute_done"][idx].record()  # on the compute stream
     grad_w_cpu = grad_b_cpu = None
@@ -139,8 +145,8 @@ def _stage_grads_to_cpu(state, idx, grad_w_gpu, grad_b_gpu, weight_cpu, bias_cpu
         if grad_b_gpu is not None:
             grad_b_cpu = grad_b_gpu.to("cpu", non_blocking=True)
         state["grad_xfer_done"][idx].record()
-    if (grad_w_cpu is not None and weight_cpu.grad is not None) or (
-        grad_b_cpu is not None and bias_cpu.grad is not None
+    if (grad_w_cpu is not None and _read_on_accumulate(weight_cpu)) or (
+        grad_b_cpu is not None and _read_on_accumulate(bias_cpu)
     ):
         state["grad_xfer_done"][idx].synchronize()
     return grad_w_cpu, grad_b_cpu
