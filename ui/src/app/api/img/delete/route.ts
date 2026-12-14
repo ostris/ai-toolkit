@@ -40,6 +40,11 @@ export async function POST(request: Request) {
       // delete caption file
       await fs.promises.unlink(captionPath);
     }
+    // and the caption's boxes file
+    const boxesPath = imgPath.replace(/\.[^/.]+$/, '') + '.boxes.txt';
+    if (await fileExists(boxesPath)) {
+      await fs.promises.unlink(boxesPath);
+    }
 
     return NextResponse.json({ success: true });
   } catch (error) {

@@ -1,7 +1,7 @@
 import { CloudLora, GroupedSelectOption, SelectOption } from "@/types";
 
 type CaptionGroup = 'image' | 'music' | 'video' | 'image/video' | 'image/video/sound';
-type AdditionalSections = 'caption.model_name_or_path2' | 'caption.caption_prompt' | 'caption.max_res' | 'caption.max_new_tokens' | 'caption.fixed_caption' | 'caption.caption_format' | 'caption.extract_vocals_before_transcribe' | 'caption.keep_timestamps' | 'caption.thinking' | 'caption.batch_size' | 'caption.layer_offloading' | 'caption.mtp' | 'caption.cuda_graph' | 'caption.vision_bf16' | 'caption.video_fps' | 'caption.system_prompt';
+type AdditionalSections = 'caption.model_name_or_path2' | 'caption.caption_prompt' | 'caption.max_res' | 'caption.max_new_tokens' | 'caption.fixed_caption' | 'caption.caption_format' | 'caption.extract_vocals_before_transcribe' | 'caption.keep_timestamps' | 'caption.thinking' | 'caption.batch_size' | 'caption.layer_offloading' | 'caption.mtp' | 'caption.cuda_graph' | 'caption.vision_bf16' | 'caption.video_fps' | 'caption.system_prompt' | 'caption.caption_grounding';
 
 export interface CaptionOption {
     name: string;
@@ -13,6 +13,8 @@ export interface CaptionOption {
     supportsLoras?: boolean;
     // compile is a no-op for this captioner (its decode is already CUDA-graphed)
     noCompile?: boolean;
+    // label of the Recaption checkbox when the captioner writes something other than captions
+    recaptionLabel?: string;
     // LoRAs published for this model, offered in the LoRA browser alongside
     // local files. Paths are 'org/repo/path_to/file.safetensors'; the captioner
     // searches the models folder for the file before downloading it to loras/.
@@ -252,6 +254,82 @@ export const captionerTypes: CaptionOption[] = [
         ],
     },
     {
+        name: 'Qwen35Captioner',
+        label: 'Qwen3.5',
+        group: 'image/video',
+        supportsLoras: true,
+        noCompile: true,
+        defaults: {
+            'config.process[0].caption.loras': [[], undefined],
+            'config.process[0].caption.model_name_or_path': ['Comfy-Org/Qwen3.5/text_encoders/qwen3.5_9b_int8_convrot.safetensors', defaultNameOrPath],
+            'config.process[0].caption.extensions': [[...extensionsVideo, ...extensionsImage], defaultExtensions],
+            'config.process[0].caption.caption_prompt': [defaultImageCaptionPrompt, undefined],
+            'config.process[0].caption.max_res': [1024, undefined],
+            'config.process[0].caption.max_new_tokens': [512, undefined],
+            'config.process[0].caption.mtp': [true, undefined],
+            'config.process[0].caption.mtp_depth': [3, undefined],
+            'config.process[0].caption.cuda_graph': [true, undefined],
+            'config.process[0].caption.vision_bf16': [true, undefined],
+            'config.process[0].caption.video_fps': [2, undefined],
+            'config.process[0].caption.thinking': [false, undefined],
+            'config.process[0].caption.caption_grounding': [false, undefined],
+            'config.process[0].caption.use_existing_caption': [false, undefined],
+            // the int8 / W4A8 ComfyUI files keep their layers; the bf16 files are quantized to this on load
+            'config.process[0].caption.quantize': [true, true],
+            'config.process[0].caption.qtype': ['convrot8', defaultQtype],
+            'config.process[0].caption.compile': [false, false],
+        },
+        name_or_path_options: [
+            { value: 'Comfy-Org/Qwen3.5/text_encoders/qwen3.5_9b_int8_convrot.safetensors', label: 'Qwen3.5 9B (int8 convrot)' },
+            { value: 'Comfy-Org/Qwen3.5/text_encoders/qwen3.5_9b_w4a8_gptq.safetensors', label: 'Qwen3.5 9B (W4A8)' },
+            { value: 'Comfy-Org/Qwen3.5/text_encoders/qwen3.5_9b_bf16.safetensors', label: 'Qwen3.5 9B (bf16)' },
+            { value: 'Comfy-Org/Qwen3.5/text_encoders/qwen3.5_4b_bf16.safetensors', label: 'Qwen3.5 4B (bf16)' },
+            { value: 'Comfy-Org/Qwen3.5/text_encoders/qwen3.5_2b_bf16.safetensors', label: 'Qwen3.5 2B (bf16)' },
+        ],
+        captionPrompts: {
+            'General (image)': defaultImageCaptionPrompt,
+            'General (video)': defaultVideoCaptionPrompt,
+            'MiniMax H4 T2V': minimaxT2VCaptionPrompt,
+            'MiniMax H4 Image': minimaxImageCaptionPrompt,
+        },
+        additionalSections: [
+            'caption.caption_prompt',
+            'caption.system_prompt',
+            'caption.max_res',
+            'caption.max_new_tokens',
+            'caption.video_fps',
+            'caption.thinking',
+            'caption.caption_grounding',
+            'caption.mtp',
+            'caption.cuda_graph',
+            'caption.vision_bf16',
+        ],
+    },
+    {
+        // grounds the captions a dataset already has; a custom path can be any Qwen3.5 / Qwen3.8 trained for it
+        name: 'CaptionGrounding',
+        label: 'Caption Grounding',
+        group: 'image',
+        supportsLoras: true,
+        noCompile: true,
+        recaptionLabel: 'Ground Again',
+        defaults: {
+            'config.process[0].caption.loras': [[], undefined],
+            'config.process[0].caption.model_name_or_path': ['ostris/caption_grounding_2B/ostris_caption_grounding_2B.safetensors', defaultNameOrPath],
+            'config.process[0].caption.extensions': [extensionsImage, defaultExtensions],
+            // a 4.5 GB bf16 file: runs as trained unless a quantization is picked
+            'config.process[0].caption.quantize': [false, true],
+            'config.process[0].caption.qtype': ['convrot8', defaultQtype],
+            'config.process[0].caption.compile': [false, false],
+            // images decoded together: one decode step costs about the same for 16 as for 1
+            'config.process[0].caption.batch_size': [16, undefined],
+        },
+        name_or_path_options: [
+            { value: 'ostris/caption_grounding_2B/ostris_caption_grounding_2B.safetensors', label: 'Ostris Caption Grounding 2B' },
+        ],
+        additionalSections: ['caption.batch_size'],
+    },
+    {
         name: 'Qwen38Captioner',
         label: 'Qwen3.8 27B',
         group: 'image/video',
@@ -270,6 +348,8 @@ export const captionerTypes: CaptionOption[] = [
             'config.process[0].caption.vision_bf16': [true, undefined],
             'config.process[0].caption.video_fps': [2, undefined],
             'config.process[0].caption.thinking': [false, undefined],
+            'config.process[0].caption.caption_grounding': [false, undefined],
+            'config.process[0].caption.use_existing_caption': [false, undefined],
             // the ComfyUI file is already W4A8; quantize only applies to the HF repo
             'config.process[0].caption.quantize': [true, true],
             'config.process[0].caption.qtype': ['convrotw4a8', defaultQtype],
@@ -292,6 +372,7 @@ export const captionerTypes: CaptionOption[] = [
             'caption.max_new_tokens',
             'caption.video_fps',
             'caption.thinking',
+            'caption.caption_grounding',
             'caption.mtp',
             'caption.cuda_graph',
             'caption.vision_bf16',

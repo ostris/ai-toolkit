@@ -13,6 +13,7 @@ import {
   Plus,
   Square,
   Sparkles,
+  SquareDashed,
   Trash2,
   X,
 } from 'lucide-react';
@@ -40,6 +41,8 @@ import { getGenerateDefaults, GenerateDefaults } from '@/app/jobs/new/options';
 import { useModelArchs } from '@/extensions/modelArchs';
 import GenerateFooter from '@/components/generate/GenerateFooter';
 import LoraBrowserModal, { LoraPick } from '@/components/generate/LoraBrowserModal';
+import { openPromptBoxEditor } from '@/components/PromptBoxEditorModal';
+import { toAspectRatio } from '@/components/UpsamplePromptsModal';
 
 interface EngineStatus {
   running: boolean;
@@ -1238,6 +1241,24 @@ function GeneratePageInner() {
                         modality === 'audio' ? 'song description, lyrics, bpm…' : 'describe what to generate'
                       }
                     />
+                  )}
+                  {entry?.promptBoxFormat && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openPromptBoxEditor({
+                          prompt: sample.prompt || '',
+                          aspectRatio: toAspectRatio(sample.width ?? 1024, sample.height ?? 1024),
+                          title: 'Prompt',
+                          format: entry.promptBoxFormat,
+                          onApply: newPrompt => setSample(s => ({ ...s, prompt: newPrompt })),
+                        })
+                      }
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-md border border-gray-600 text-gray-300 hover:bg-gray-800 transition-colors"
+                    >
+                      <SquareDashed className="w-3.5 h-3.5" />
+                      Edit caption &amp; boxes
+                    </button>
                   )}
                   {(sample.guidance_scale ?? 4) > 1 && modality !== 'audio' && (
                     <TextAreaInput

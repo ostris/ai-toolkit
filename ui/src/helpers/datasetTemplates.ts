@@ -15,7 +15,8 @@ const datasetTemplates: { [key: string]: string } = {
     ]
   }
 }
-`
+`,
+    grounded_caption: `{"caption":"","masks":[]}`
 };
 
 export default datasetTemplates;
