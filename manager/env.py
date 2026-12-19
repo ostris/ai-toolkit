@@ -494,10 +494,18 @@ def _stale_git_pins(spec):
 
 
 # optional packages whose import name differs from the distribution name
-_IMPORT_ALIASES = {"flash_linear_attention": "fla"}
+_IMPORT_ALIASES = {
+    "flash_linear_attention": "fla",
+    "fla_core": "fla",
+    "triton_windows": "triton",
+    "amd_adlx": "adlx",
+}
 # companion dists to remove on rollback (fla-core provides the `fla` module
 # itself; leaving it behind would keep the broken import resolvable)
 _ROLLBACK_EXTRAS = {"flash_linear_attention": ["fla-core"]}
+# dists to remove before installing an optional (an older flash-linear-attention
+# would keep its fla.layers on top of a newer fla-core)
+_REPLACES = {"fla_core": ["flash-linear-attention"]}
 
 
 def _optional_names(pkg):
@@ -576,6 +584,9 @@ def ensure_requirements(spec, dry_run=False, force=False):
     # pass enforces.
     for pkg in _filter_extras(spec.optional_packages):
         label = os.path.basename(pkg) if "://" in pkg else pkg
+        dist_name, import_name = _optional_names(pkg)
+        if dist_name in _REPLACES:
+            _pip_uninstall(_REPLACES[dist_name], dry_run=dry_run)
         info("Installing optional accelerator: %s" % label)
         code = _pip_install([pkg] + find_links, dry_run=dry_run, check=False)
         if code != 0:
@@ -586,7 +597,6 @@ def ensure_requirements(spec, dry_run=False, force=False):
         # prebuilt accelerator wheels are sometimes built against a torch
         # nightly and fail to load against the release ABI — verify the
         # import and roll back rather than leaving a broken wheel installed
-        dist_name, import_name = _optional_names(pkg)
         if not _venv_import_ok(import_name):
             warn(
                 "%s installed but fails to import against this torch build — "
