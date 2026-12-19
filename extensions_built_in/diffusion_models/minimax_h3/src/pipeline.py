@@ -213,7 +213,7 @@ class MiniMaxH3Pipeline:
             sigmas_v, video_shift, getattr(model, "audio_sigma_shift", AUDIO_SIGMA_SHIFT)
         )
 
-        position_ids = layout.position_ids[None].to(device)
+        position_ids = layout.position_ids[None].to(device=device, dtype=torch.float32)
         tags = layout.token_tags[None].to(device)
         video_indices = layout.video_indices.to(device)
         audio_indices = layout.audio_indices.to(device)

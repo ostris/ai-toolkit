@@ -1009,7 +1009,7 @@ class MinimaxH3Model(BaseModel):
             encoder_hidden_states=text_batch,
             row_timesteps=row_t.to(device),
             token_tags=token_tags.to(device),
-            position_ids=position_ids.to(device),
+            position_ids=position_ids.to(device=device, dtype=torch.float32),
             video_indices=video_indices.to(device),
             audio_indices=audio_indices.to(device),
             text_indices=text_indices.to(device),
