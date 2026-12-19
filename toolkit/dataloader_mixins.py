@@ -2552,6 +2552,9 @@ class TextEmbeddingCachingMixin:
             super().__init__(**kwargs)
         self.is_caching_text_embeddings = self.dataset_config.cache_text_embeddings
 
+    # caching never needs grads, and a recorded graph pins the quantized TE weights
+    # (later .to() then fails with "Couldn't swap ...weight", ostris/ai-toolkit#1127)
+    @torch.no_grad()
     def cache_text_embeddings(self: 'AiToolkitDataset'):
         with accelerator.main_process_first():
             print_acc(f"Caching text_embeddings for {self.dataset_path}")
