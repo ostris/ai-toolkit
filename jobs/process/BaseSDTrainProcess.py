@@ -1856,17 +1856,22 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 unet.gradient_checkpointing = True
             else:
                 print("Gradient checkpointing not supported on this model")
-            if isinstance(text_encoder, list):
-                for te in text_encoder:
-                    if hasattr(te, 'enable_gradient_checkpointing'):
-                        te.enable_gradient_checkpointing()
-                    if hasattr(te, "gradient_checkpointing_enable"):
-                        te.gradient_checkpointing_enable()
-            else:
-                if hasattr(text_encoder, 'enable_gradient_checkpointing'):
-                    text_encoder.enable_gradient_checkpointing()
-                if hasattr(text_encoder, "gradient_checkpointing_enable"):
-                    text_encoder.gradient_checkpointing_enable()
+            # only checkpoint the text encoder when it is actually trained:
+            # transformers' gradient_checkpointing_enable() installs an
+            # input-require-grads hook on the embeddings, which makes the
+            # frozen TE forward build an autograd graph even in eval/no_grad
+            if self.train_config.train_text_encoder:
+                if isinstance(text_encoder, list):
+                    for te in text_encoder:
+                        if hasattr(te, 'enable_gradient_checkpointing'):
+                            te.enable_gradient_checkpointing()
+                        if hasattr(te, "gradient_checkpointing_enable"):
+                            te.gradient_checkpointing_enable()
+                else:
+                    if hasattr(text_encoder, 'enable_gradient_checkpointing'):
+                        text_encoder.enable_gradient_checkpointing()
+                    if hasattr(text_encoder, "gradient_checkpointing_enable"):
+                        text_encoder.gradient_checkpointing_enable()
 
         if self.sd.refiner_unet is not None:
             self.sd.refiner_unet.to(self.device_torch, dtype=dtype)
