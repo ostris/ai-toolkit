@@ -606,8 +606,7 @@ class Automagic5(Automagic3):
         super()._rebuild_group_index()
         n = len(self.param_groups)
         self._group_dot = [None] * n
-        self._group_g_sq = [None] * n
-        self._group_m_sq = [None] * n
+        self._group_denom = [None] * n
         self._group_sig_mean = [None] * n
         self._group_sig_sq = [None] * n
 
@@ -700,18 +699,18 @@ class Automagic5(Automagic3):
     def _accum_group_stats(
         self, gi: int, dot: torch.Tensor, grad_sq: torch.Tensor, m_sq: torch.Tensor
     ) -> None:
+        # Per-tensor Cauchy-Schwarz bound avoids cross-term inflation from tiny high-grad norms/heads
+        bound = (grad_sq * m_sq).sqrt()
         if self._group_dot[gi] is None:
             self._group_dot[gi] = dot
-            self._group_g_sq[gi] = grad_sq
-            self._group_m_sq[gi] = m_sq
+            self._group_denom[gi] = bound
         else:
             acc = self._group_dot[gi]
             dev = acc.device
             acc.add_(dot if dot.device == dev else dot.to(dev))
-            self._group_g_sq[gi].add_(
-                grad_sq if grad_sq.device == dev else grad_sq.to(dev)
+            self._group_denom[gi].add_(
+                bound if bound.device == dev else bound.to(dev)
             )
-            self._group_m_sq[gi].add_(m_sq if m_sq.device == dev else m_sq.to(dev))
 
     # -------------------------------------------------------------- per-param
 
@@ -1104,9 +1103,7 @@ class Automagic5(Automagic3):
             dot = self._group_dot[gi]
             if dot is None:
                 continue
-            denom = (
-                (self._group_g_sq[gi] * self._group_m_sq[gi]).sqrt().clamp(min=1e-30)
-            )
+            denom = self._group_denom[gi].clamp(min=1e-30)
             obs = dot / denom
             if self._group_sig_mean[gi] is None:
                 self._group_sig_mean[gi] = obs.clone()
@@ -1130,8 +1127,7 @@ class Automagic5(Automagic3):
                 f = factor if factor.device == lr_t.device else factor.to(lr_t.device)
                 lr_t.mul_(f).clamp_(min=group["min_lr"], max=group["max_lr"])
             self._group_dot[gi] = None
-            self._group_g_sq[gi] = None
-            self._group_m_sq[gi] = None
+            self._group_denom[gi] = None
 
     def state_dict(self):
         sd = super().state_dict()
