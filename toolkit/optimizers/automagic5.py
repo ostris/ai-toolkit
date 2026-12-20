@@ -564,7 +564,7 @@ class Automagic5(Automagic3):
         dir_decay: float = 0.9,
         kahan: bool = True,
         kahan_bits: int = 8,
-        auto_pools: bool = True,
+        auto_pools: bool = False,
         fused: bool = True,
         use_triton: bool = True,
     ):
