@@ -2718,6 +2718,13 @@ class BaseSDTrainProcess(BaseTrainProcess):
                     else:
                         learning_rate = optimizer.param_groups[0]['lr']
 
+                    if hasattr(optimizer, 'get_additional_logs'):
+                        opt_logs = optimizer.get_additional_logs()
+                        if opt_logs:
+                            if self.additional_logs is None:
+                                self.additional_logs = {}
+                            self.additional_logs.update(opt_logs)
+
                     prog_bar_string = f"lr: {learning_rate:.1e}"
                     for key, value in loss_dict.items():
                         prog_bar_string += f" {key}: {value:.3e}"

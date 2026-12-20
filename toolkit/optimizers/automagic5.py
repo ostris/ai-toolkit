@@ -564,6 +564,7 @@ class Automagic5(Automagic3):
         dir_decay: float = 0.9,
         kahan: bool = True,
         kahan_bits: int = 8,
+        auto_pools: bool = True,
         fused: bool = True,
         use_triton: bool = True,
     ):
@@ -583,6 +584,7 @@ class Automagic5(Automagic3):
         self.lr_rate = float(lr_rate)
         self.dir_decay = float(dir_decay)
         self.kahan_bits = kahan_bits
+        self.auto_pools = bool(auto_pools)
         self.use_triton = bool(use_triton) and _HAS_TRITON
         self._rng_counter = 1
         super().__init__(
@@ -602,9 +604,58 @@ class Automagic5(Automagic3):
         self._rng_counter = (self._rng_counter + 1) & 0x7FFFFFFF
         return ((self._rng_counter * 0x9E3779B1) ^ (self._rng_counter >> 13)) & 0x7FFFFFFF
 
+    def _build_pools(self) -> list:
+        # Partition each param_group into static vote pools: (group, params, role, total_numel)
+        pools = []
+        for gi, group in enumerate(self.param_groups):
+            params = list(group["params"])
+            if not params:
+                continue
+            if not self.auto_pools:
+                pools.append((group, params, f"group_{gi}", sum(p.numel() for p in params)))
+                continue
+            vecs = [p for p in params if p.dim() < 2]
+            mats = [p for p in params if p.dim() >= 2]
+            if vecs:
+                pools.append((group, vecs, "1d", sum(p.numel() for p in vecs)))
+            m = len(mats)
+            if m == 0:
+                continue
+            if m <= 6:
+                for p in mats:
+                    pools.append((group, [p], "heads", p.numel()))
+                continue
+            total_numel = sum(p.numel() for p in mats)
+            if total_numel < 100_000_000:
+                k = 2
+            elif total_numel < 2_000_000_000:
+                k = 4
+            else:
+                k = 6
+            k = min(k, max(2, m // 4))
+            # Dedicated tail pool isolates hot readout blocks (~6-12% of depth)
+            tail = min(m // k, max(1, round(m / (2 * k + 4))))
+            body = m - tail
+            body_k = k - 1
+            for i in range(body_k):
+                lo = (body * i) // body_k
+                hi = (body * (i + 1)) // body_k
+                if hi > lo:
+                    chunk = mats[lo:hi]
+                    role = "early" if (body_k >= 2 and i == 0) else "mid"
+                    pools.append((group, chunk, role, sum(p.numel() for p in chunk)))
+            tail_chunk = mats[body:]
+            pools.append((group, tail_chunk, "late", sum(p.numel() for p in tail_chunk)))
+        return pools
+
     def _rebuild_group_index(self) -> None:
         super()._rebuild_group_index()
-        n = len(self.param_groups)
+        self._pools = self._build_pools()
+        self._param_pool_index = {}
+        for pi, (_, pool_params, _, _) in enumerate(self._pools):
+            for p in pool_params:
+                self._param_pool_index[p] = pi
+        n = len(self._pools)
         self._group_dot = [None] * n
         self._group_denom = [None] * n
         self._group_sig_mean = [None] * n
@@ -937,7 +988,7 @@ class Automagic5(Automagic3):
         if p.grad.is_sparse:
             raise RuntimeError("Automagic5 does not support sparse gradients.")
 
-        gi = self._param_group_index.get(p)
+        pi = self._param_pool_index.get(p)
 
         if (
             self.use_triton
@@ -947,7 +998,7 @@ class Automagic5(Automagic3):
             and _probe_triton_device(p.device)
         ):
             try:
-                self._update_param_triton(p, state, group, gi)
+                self._update_param_triton(p, state, group, pi)
                 return
             except Exception as e:
                 print(
@@ -970,10 +1021,10 @@ class Automagic5(Automagic3):
         has_grad = (grad_sq_sum > 0.0).to(torch.float32)
 
         # Accumulate pooled raw_grad . recent_move cosine terms before updating recent_move
-        if step >= 1 and gi is not None:
+        if step >= 1 and pi is not None:
             dot = (grad * recent_move).sum()
             m_sq = (recent_move * recent_move).sum() * has_grad
-            self._accum_group_stats(gi, dot, grad_sq_sum.clone(), m_sq)
+            self._accum_group_stats(pi, dot, grad_sq_sum.clone(), m_sq)
 
         beta2 = group["beta2"]
         eps = group["eps"]
@@ -1099,35 +1150,80 @@ class Automagic5(Automagic3):
     # ----------------------------------------------------------- optimizer API
 
     def _apply_group_votes(self) -> None:
-        for gi, group in enumerate(self.param_groups):
-            dot = self._group_dot[gi]
+        for pi, (group, pool_params, _, _) in enumerate(self._pools):
+            dot = self._group_dot[pi]
             if dot is None:
                 continue
-            denom = self._group_denom[gi].clamp(min=1e-30)
+            denom = self._group_denom[pi].clamp(min=1e-30)
             obs = dot / denom
-            if self._group_sig_mean[gi] is None:
-                self._group_sig_mean[gi] = obs.clone()
-                self._group_sig_sq[gi] = (obs * obs).clone()
+            if self._group_sig_mean[pi] is None:
+                self._group_sig_mean[pi] = obs.clone()
+                self._group_sig_sq[pi] = (obs * obs).clone()
             else:
-                self._group_sig_mean[gi].mul_(self.snr_decay).add_(
+                self._group_sig_mean[pi].mul_(self.snr_decay).add_(
                     obs, alpha=1.0 - self.snr_decay
                 )
-                self._group_sig_sq[gi].mul_(self.snr_decay).add_(
+                self._group_sig_sq[pi].mul_(self.snr_decay).add_(
                     obs * obs, alpha=1.0 - self.snr_decay
                 )
-            snr = self._group_sig_mean[gi] / self._group_sig_sq[gi].sqrt().clamp(
+            snr = self._group_sig_mean[pi] / self._group_sig_sq[pi].sqrt().clamp(
                 min=1e-30
             )
             factor = torch.exp(snr * self.lr_rate)
-            for p in group["params"]:
+            for p in pool_params:
                 st = self.state.get(p)
                 if st is None or "lr" not in st:
                     continue
                 lr_t = st["lr"]
                 f = factor if factor.device == lr_t.device else factor.to(lr_t.device)
                 lr_t.mul_(f).clamp_(min=group["min_lr"], max=group["max_lr"])
-            self._group_dot[gi] = None
-            self._group_denom[gi] = None
+            self._group_dot[pi] = None
+            self._group_denom[pi] = None
+
+    def _pool_lr(self, group: dict, pool_params: list) -> float:
+        for p in pool_params:
+            st = self.state.get(p)
+            if st is not None and "lr" in st:
+                return float(st["lr"])
+        return float(group["lr"])
+
+    def get_learning_rates(self) -> list:
+        by_group = {id(g): [0.0, 0] for g in self.param_groups}
+        for group, pool_params, _, n in self._pools:
+            acc = by_group.get(id(group))
+            if acc is not None:
+                acc[0] += self._pool_lr(group, pool_params) * n
+                acc[1] += n
+        return [
+            by_group[id(g)][0] / by_group[id(g)][1]
+            if by_group[id(g)][1] > 0
+            else float(g["lr"])
+            for g in self.param_groups
+        ]
+
+    def get_avg_learning_rate(self) -> float:
+        weighted, total = 0.0, 0
+        for group, pool_params, _, n in self._pools:
+            weighted += self._pool_lr(group, pool_params) * n
+            total += n
+        if total > 0:
+            return weighted / total
+        lrs = [float(g["lr"]) for g in self.param_groups]
+        return sum(lrs) / len(lrs) if lrs else float(self.defaults["lr"])
+
+    def get_additional_logs(self) -> dict:
+        if len(self._pools) <= 1:
+            return {}
+        by_role = {}
+        for group, pool_params, role, n in self._pools:
+            acc = by_role.setdefault(role, [0.0, 0])
+            acc[0] += self._pool_lr(group, pool_params) * n
+            acc[1] += n
+        return {
+            f"lr/{role}": weighted / total
+            for role, (weighted, total) in by_role.items()
+            if total > 0
+        }
 
     def state_dict(self):
         sd = super().state_dict()
@@ -1155,8 +1251,13 @@ class Automagic5(Automagic3):
         for group in self.param_groups:
             for k, v in self.defaults.items():
                 group[k] = v
+        self._rebuild_group_index()
+
+        # Sync each vote pool to the geometric median of its saved LRs
+        pool_med = {}
+        for pi, (_, pool_params, _, _) in enumerate(self._pools):
             lrs = []
-            for p in group["params"]:
+            for p in pool_params:
                 orig = param_saved_state.get(p)
                 lr_src = orig.get("lr") if isinstance(orig, dict) else None
                 if not isinstance(lr_src, torch.Tensor):
@@ -1164,15 +1265,16 @@ class Automagic5(Automagic3):
                     lr_src = st.get("lr") if st is not None else None
                 if isinstance(lr_src, torch.Tensor):
                     lrs.append(lr_src)
-            med = None
             if lrs:
                 dev = lrs[0].device
-                med = (
+                pool_med[pi] = (
                     torch.stack([t.to(torch.float32).to(dev) for t in lrs])
                     .log_()
                     .median()
                     .exp_()
                 )
+
+        for group in self.param_groups:
             for p in group["params"]:
                 st = self.state.get(p)
                 if not st:
@@ -1182,6 +1284,7 @@ class Automagic5(Automagic3):
                 for old_key in ("sign_history", "hist_idx", "hist_fill", "sens_ref", "kahan_rem"):
                     st.pop(old_key, None)
 
+                med = pool_med.get(self._param_pool_index.get(p))
                 if isinstance(st.get("lr"), torch.Tensor):
                     st["lr"] = st["lr"].to(torch.float32)
                     if med is not None:
