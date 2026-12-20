@@ -209,6 +209,7 @@ if _HAS_TRITON:
         @triton.jit
         def _am5_weight_and_move_kernel(
             p_ptr,
+            rem_ptr,  # bf16 Kahan remainder (int8 or int16); unused when KAHAN_BITS == 0
             upd_ptr,  # in: unnormalized update; out: new_move fp32
             move_i8_ptr,
             move_scale_ptr,
@@ -223,6 +224,7 @@ if _HAS_TRITON:
             numel_f,
             HAS_WD: tl.constexpr,
             DTYPE_CODE: tl.constexpr,  # 0=fp32, 1=bf16, 2=fp16
+            KAHAN_BITS: tl.constexpr,  # 0=off, 8=int8 (fp24), 16=int16 (fp32)
             BLOCK: tl.constexpr,
         ):
             pid = tl.program_id(0)
@@ -239,20 +241,61 @@ if _HAS_TRITON:
             lr = tl.load(lr_ptr)
 
             p_val = tl.load(p_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+            if DTYPE_CODE == 1 and KAHAN_BITS == 16:
+                rem = tl.load(rem_ptr + offs, mask=mask, other=0).to(tl.int32)
+                p_bits = p_val.to(tl.int32, bitcast=True) + rem
+                p_val = p_bits.to(tl.float32, bitcast=True)
+            elif DTYPE_CODE == 1 and KAHAN_BITS == 8:
+                rem = tl.load(rem_ptr + offs, mask=mask, other=0).to(tl.int32)
+                p_bits = p_val.to(tl.int32, bitcast=True) + (rem << 8)
+                p_val = p_bits.to(tl.float32, bitcast=True)
+
             upd_w = u + wd * p_val if HAS_WD else u
             new_p = p_val - lr * upd_w
 
             if DTYPE_CODE == 0:
                 tl.store(p_ptr + offs, new_p, mask=mask)
             elif DTYPE_CODE == 1:
-                bits = new_p.to(tl.uint32, bitcast=True)
-                rnd = tl.randint(seed, offs).to(tl.uint32) & 0xFFFF
-                bits = (bits + rnd) & 0xFFFF0000
-                tl.store(
-                    p_ptr + offs,
-                    bits.to(tl.float32, bitcast=True).to(tl.bfloat16),
-                    mask=mask,
-                )
+                if KAHAN_BITS == 16:
+                    bits = new_p.to(tl.uint32, bitcast=True)
+                    bf16_bits = (bits + 0x8000) & 0xFFFF0000
+                    rem_out = (
+                        bits.to(tl.int32, bitcast=True)
+                        - bf16_bits.to(tl.int32, bitcast=True)
+                    ).to(tl.int16)
+                    tl.store(
+                        p_ptr + offs,
+                        bf16_bits.to(tl.float32, bitcast=True).to(tl.bfloat16),
+                        mask=mask,
+                    )
+                    tl.store(rem_ptr + offs, rem_out, mask=mask)
+                elif KAHAN_BITS == 8:
+                    bits = new_p.to(tl.uint32, bitcast=True)
+                    rnd = tl.randint(seed, offs).to(tl.uint32) & 0xFF
+                    bits_24 = (bits + rnd) & 0xFFFFFF00
+                    bf16_bits = (bits_24 + 0x8000) & 0xFFFF0000
+                    rem_out = (
+                        (
+                            bits_24.to(tl.int32, bitcast=True)
+                            - bf16_bits.to(tl.int32, bitcast=True)
+                        )
+                        >> 8
+                    ).to(tl.int8)
+                    tl.store(
+                        p_ptr + offs,
+                        bf16_bits.to(tl.float32, bitcast=True).to(tl.bfloat16),
+                        mask=mask,
+                    )
+                    tl.store(rem_ptr + offs, rem_out, mask=mask)
+                else:
+                    bits = new_p.to(tl.uint32, bitcast=True)
+                    rnd = tl.randint(seed, offs).to(tl.uint32) & 0xFFFF
+                    bits = (bits + rnd) & 0xFFFF0000
+                    tl.store(
+                        p_ptr + offs,
+                        bits.to(tl.float32, bitcast=True).to(tl.bfloat16),
+                        mask=mask,
+                    )
             else:
                 bits = new_p.to(tl.uint32, bitcast=True)
                 rnd = tl.randint(seed, offs).to(tl.uint32) & 0x1FFF
@@ -274,6 +317,81 @@ if _HAS_TRITON:
             # Non-negative fp32 has identical ordering as int32; int32 atomic_max works on all Triton versions
             blk_max = tl.max(tl.where(mask, tl.abs(m_new), 0.0), axis=0)
             tl.atomic_max(max_abs_i32_ptr, blk_max.to(tl.int32, bitcast=True))
+
+        @triton.jit
+        def _am5_weight_and_move_k4_kernel(
+            p_ptr,
+            rem_u8_ptr,  # packed 4-bit signed remainders: low nibble = even idx, high = odd
+            upd_ptr,  # in: unnormalized update; out: new_move fp32
+            move_i8_ptr,
+            move_scale_ptr,
+            lr_ptr,
+            stats_ptr,  # stats[0] = grad_sq_sum
+            u_sq_ptr,
+            max_abs_i32_ptr,
+            wd,
+            move_decay,
+            seed,
+            numel,
+            numel_f,
+            HAS_WD: tl.constexpr,
+            HALF_BLOCK: tl.constexpr,  # bytes per block; processes 2 * HALF_BLOCK elements
+        ):
+            pid = tl.program_id(0)
+            pair_offs = pid * HALF_BLOCK + tl.arange(0, HALF_BLOCK)
+            e_offs = pair_offs * 2
+            o_offs = e_offs + 1
+            mask_e = e_offs < numel
+            mask_o = o_offs < numel
+
+            grad_sq = tl.load(stats_ptr)
+            has_grad = tl.where(grad_sq > 0.0, 1.0, 0.0)
+            u_sq = tl.load(u_sq_ptr)
+            u_rms = tl.maximum(tl.sqrt(u_sq / numel_f), 1e-30)
+            u_scale = has_grad / u_rms
+            lr = tl.load(lr_ptr)
+            m_scale = tl.load(move_scale_ptr)
+
+            packed = tl.load(rem_u8_ptr + pair_offs, mask=mask_e, other=0).to(tl.int32)
+            rem_e = ((packed & 0xF) ^ 8) - 8
+            rem_o = (((packed >> 4) & 0xF) ^ 8) - 8
+
+            # Even elements
+            u_e = tl.load(upd_ptr + e_offs, mask=mask_e, other=0.0) * u_scale
+            p_e = tl.load(p_ptr + e_offs, mask=mask_e, other=0.0).to(tl.float32)
+            p_e = (p_e.to(tl.int32, bitcast=True) + (rem_e << 12)).to(tl.float32, bitcast=True)
+            new_e = p_e - lr * (u_e + wd * p_e if HAS_WD else u_e)
+            b_e = new_e.to(tl.uint32, bitcast=True)
+            b20_e = (b_e + (tl.randint(seed, e_offs).to(tl.uint32) & 0xFFF)) & 0xFFFFF000
+            bf16_e = (b20_e + 0x8000) & 0xFFFF0000
+            nib_e = ((b20_e.to(tl.int32, bitcast=True) - bf16_e.to(tl.int32, bitcast=True)) >> 12) & 0xF
+            tl.store(p_ptr + e_offs, bf16_e.to(tl.float32, bitcast=True).to(tl.bfloat16), mask=mask_e)
+
+            # Odd elements
+            u_o = tl.load(upd_ptr + o_offs, mask=mask_o, other=0.0) * u_scale
+            p_o = tl.load(p_ptr + o_offs, mask=mask_o, other=0.0).to(tl.float32)
+            p_o = (p_o.to(tl.int32, bitcast=True) + (rem_o << 12)).to(tl.float32, bitcast=True)
+            new_o = p_o - lr * (u_o + wd * p_o if HAS_WD else u_o)
+            b_o = new_o.to(tl.uint32, bitcast=True)
+            b20_o = (b_o + (tl.randint(seed, o_offs).to(tl.uint32) & 0xFFF)) & 0xFFFFF000
+            bf16_o = (b20_o + 0x8000) & 0xFFFF0000
+            nib_o = ((b20_o.to(tl.int32, bitcast=True) - bf16_o.to(tl.int32, bitcast=True)) >> 12) & 0xF
+            tl.store(p_ptr + o_offs, bf16_o.to(tl.float32, bitcast=True).to(tl.bfloat16), mask=mask_o)
+
+            packed_out = (nib_e | (tl.where(mask_o, nib_o, 0) << 4)).to(tl.uint8)
+            tl.store(rem_u8_ptr + pair_offs, packed_out, mask=mask_e)
+
+            m_old_e = tl.load(move_i8_ptr + e_offs, mask=mask_e, other=0).to(tl.float32) * m_scale
+            m_new_e = move_decay * m_old_e + (1.0 - move_decay) * u_e
+            tl.store(upd_ptr + e_offs, m_new_e, mask=mask_e)
+
+            m_old_o = tl.load(move_i8_ptr + o_offs, mask=mask_o, other=0).to(tl.float32) * m_scale
+            m_new_o = move_decay * m_old_o + (1.0 - move_decay) * u_o
+            tl.store(upd_ptr + o_offs, m_new_o, mask=mask_o)
+
+            max_e = tl.max(tl.where(mask_e, tl.abs(m_new_e), 0.0), axis=0)
+            max_o = tl.max(tl.where(mask_o, tl.abs(m_new_o), 0.0), axis=0)
+            tl.atomic_max(max_abs_i32_ptr, tl.maximum(max_e, max_o).to(tl.int32, bitcast=True))
 
         @triton.jit
         def _am5_quantize_move_sr_kernel(
@@ -351,16 +469,35 @@ def _probe_triton_device(device: torch.device) -> bool:
         _am5_right_hh_and_u_sq_kernel[(1, 1)](
             work, row_sq, vec, u_sq, rows, cols, 32, 128
         )
+        rem_i8 = torch.zeros((rows, cols), dtype=torch.int8, device=device)
+        rem_i16 = torch.zeros((rows, cols), dtype=torch.int16, device=device)
         for dtype_code, dt in ((0, torch.float32), (1, torch.bfloat16), (2, torch.float16)):
             p_dummy = torch.ones((rows, cols), dtype=dt, device=device)
-            for has_wd in (False, True):
-                max_abs_i32.zero_()
-                _am5_weight_and_move_kernel[(1,)](
-                    p_dummy, work, move_i8, move_scale, lr, stats, u_sq,
-                    max_abs_i32, 0.01 if has_wd else 0.0, 63.0 / 64.0, 12345,
-                    numel, float(numel), HAS_WD=has_wd, DTYPE_CODE=dtype_code, BLOCK=1024,
-                )
-                assert torch.isfinite(p_dummy.float()).all()
+            kahan_modes = (
+                ((0, rem_i8), (8, rem_i8), (16, rem_i16))
+                if dtype_code == 1
+                else ((0, rem_i8),)
+            )
+            for kahan_bits, rem_dummy in kahan_modes:
+                for has_wd in (False, True):
+                    max_abs_i32.zero_()
+                    _am5_weight_and_move_kernel[(1,)](
+                        p_dummy, rem_dummy, work, move_i8, move_scale, lr, stats, u_sq,
+                        max_abs_i32, 0.01 if has_wd else 0.0, 63.0 / 64.0, 12345,
+                        numel, float(numel), HAS_WD=has_wd, DTYPE_CODE=dtype_code,
+                        KAHAN_BITS=kahan_bits, BLOCK=1024,
+                    )
+                    assert torch.isfinite(p_dummy.float()).all()
+        rem_u8 = torch.zeros(((numel + 1) // 2,), dtype=torch.uint8, device=device)
+        p_bf16_dummy = torch.ones((rows, cols), dtype=torch.bfloat16, device=device)
+        for has_wd in (False, True):
+            max_abs_i32.zero_()
+            _am5_weight_and_move_k4_kernel[(1,)](
+                p_bf16_dummy, rem_u8, work, move_i8, move_scale, lr, stats, u_sq,
+                max_abs_i32, 0.01 if has_wd else 0.0, 63.0 / 64.0, 12345,
+                numel, float(numel), HAS_WD=has_wd, HALF_BLOCK=512,
+            )
+            assert torch.isfinite(p_bf16_dummy.float()).all()
         _am5_quantize_move_sr_kernel[(1,)](
             work, move_i8, max_abs_i32, move_scale, 67890, numel, BLOCK=1024
         )
@@ -425,6 +562,8 @@ class Automagic5(Automagic3):
         snr_decay: float = 7.0 / 8.0,
         lr_rate: float = 1.0 / 32.0,
         dir_decay: float = 0.9,
+        kahan: bool = True,
+        kahan_bits: int = 8,
         fused: bool = True,
         use_triton: bool = True,
     ):
@@ -436,10 +575,14 @@ class Automagic5(Automagic3):
             raise ValueError(f"lr_rate ({lr_rate}) must be > 0")
         if not 0.0 <= dir_decay < 1.0:
             raise ValueError(f"dir_decay ({dir_decay}) must be in [0, 1)")
+        kahan_bits = 0 if not kahan else int(kahan_bits)
+        if kahan_bits not in (0, 4, 8, 16):
+            raise ValueError(f"kahan_bits ({kahan_bits}) must be 0, 4, 8, or 16")
         self.move_decay = float(move_decay)
         self.snr_decay = float(snr_decay)
         self.lr_rate = float(lr_rate)
         self.dir_decay = float(dir_decay)
+        self.kahan_bits = kahan_bits
         self.use_triton = bool(use_triton) and _HAS_TRITON
         self._rng_counter = 1
         super().__init__(
@@ -467,6 +610,27 @@ class Automagic5(Automagic3):
         self._group_m_sq = [None] * n
         self._group_sig_mean = [None] * n
         self._group_sig_sq = [None] * n
+
+    def _get_kahan_rem(self, p: torch.Tensor, state: dict):
+        # Transient bf16 Kahan remainder (never saved/restored); lazily initialized on first update
+        if self.kahan_bits == 0 or p.dtype != torch.bfloat16:
+            return None
+        if self.kahan_bits == 4:
+            want_shape, want_dtype = ((p.numel() + 1) // 2,), torch.uint8
+        elif self.kahan_bits == 8:
+            want_shape, want_dtype = p.shape, torch.int8
+        else:
+            want_shape, want_dtype = p.shape, torch.int16
+        rem = state.get("kahan_rem")
+        if (
+            not isinstance(rem, torch.Tensor)
+            or rem.shape != want_shape
+            or rem.dtype != want_dtype
+            or rem.device != p.device
+        ):
+            rem = torch.zeros(want_shape, dtype=want_dtype, device=p.device)
+            state["kahan_rem"] = rem
+        return rem
 
     def _init_state(self, p: torch.Tensor, group: dict) -> None:
         state = self.state[p]
@@ -691,26 +855,51 @@ class Automagic5(Automagic3):
             if p.dtype == torch.float32
             else (1 if p.dtype == torch.bfloat16 else 2)
         )
+        rem = self._get_kahan_rem(p, state)
+        kahan_bits = self.kahan_bits if rem is not None else 0
         wd = float(group["weight_decay"])
         max_abs_i32 = torch.zeros(1, dtype=torch.int32, device=dev)
-        _am5_weight_and_move_kernel[grid_1d](
-            p,
-            work,
-            state["recent_move"],
-            state["move_scale"],
-            state["lr"],
-            stats,
-            u_sq,
-            max_abs_i32,
-            wd,
-            self.move_decay,
-            self._next_seed(),
-            numel,
-            float(numel),
-            HAS_WD=(wd != 0.0),
-            DTYPE_CODE=dtype_code,
-            BLOCK=BLOCK_1D,
-        )
+        if kahan_bits == 4:
+            _am5_weight_and_move_k4_kernel[grid_1d](
+                p,
+                rem,
+                work,
+                state["recent_move"],
+                state["move_scale"],
+                state["lr"],
+                stats,
+                u_sq,
+                max_abs_i32,
+                wd,
+                self.move_decay,
+                self._next_seed(),
+                numel,
+                float(numel),
+                HAS_WD=(wd != 0.0),
+                HALF_BLOCK=BLOCK_1D // 2,
+            )
+        else:
+            rem_ptr = rem if rem is not None else state["recent_move"]
+            _am5_weight_and_move_kernel[grid_1d](
+                p,
+                rem_ptr,
+                work,
+                state["recent_move"],
+                state["move_scale"],
+                state["lr"],
+                stats,
+                u_sq,
+                max_abs_i32,
+                wd,
+                self.move_decay,
+                self._next_seed(),
+                numel,
+                float(numel),
+                HAS_WD=(wd != 0.0),
+                DTYPE_CODE=dtype_code,
+                KAHAN_BITS=kahan_bits,
+                BLOCK=BLOCK_1D,
+            )
         _am5_quantize_move_sr_kernel[grid_1d](
             work,
             state["recent_move"],
@@ -861,6 +1050,44 @@ class Automagic5(Automagic3):
             if wd != 0.0:
                 update.add_(p, alpha=wd)
             p.addcmul_(update, lr_t, value=-1.0)
+        elif p.dtype == torch.bfloat16 and self.kahan_bits > 0:
+            rem = self._get_kahan_rem(p, state)
+            p_bits = p.to(torch.float32).view(torch.int32)
+            if self.kahan_bits == 16:
+                new_p_fp32 = (p_bits + rem.to(torch.int32)).view(torch.float32)
+            elif self.kahan_bits == 8:
+                new_p_fp32 = (p_bits + (rem.to(torch.int32) << 8)).view(torch.float32)
+            else:
+                packed = rem.to(torch.int32)
+                lo = ((packed & 0xF) ^ 8) - 8
+                hi = (((packed >> 4) & 0xF) ^ 8) - 8
+                rem_flat = torch.stack((lo, hi), dim=-1).reshape(-1)[: p.numel()].view_as(p)
+                new_p_fp32 = (p_bits + (rem_flat << 12)).view(torch.float32)
+            if wd != 0.0:
+                update.add_(new_p_fp32, alpha=wd)
+            new_p_fp32.addcmul_(update, lr_t, value=-1.0)
+            bits = new_p_fp32.view(torch.int32)
+            if self.kahan_bits == 16:
+                bf16_bits = (bits + 0x8000) & (-65536)
+                rem.copy_((bits - bf16_bits).to(torch.int16))
+            elif self.kahan_bits == 8:
+                rnd = torch.randint(
+                    0, 256, bits.shape, device=bits.device, dtype=torch.int32
+                )
+                bits_24 = (bits + rnd) & (-256)
+                bf16_bits = (bits_24 + 0x8000) & (-65536)
+                rem.copy_(((bits_24 - bf16_bits) >> 8).to(torch.int8))
+            else:
+                rnd = torch.randint(
+                    0, 4096, bits.shape, device=bits.device, dtype=torch.int32
+                )
+                bits_20 = (bits + rnd) & (-4096)
+                bf16_bits = (bits_20 + 0x8000) & (-65536)
+                rem_i4 = ((bits_20 - bf16_bits) >> 12).reshape(-1) & 0xF
+                if rem_i4.numel() & 1:
+                    rem_i4 = torch.cat((rem_i4, rem_i4.new_zeros(1)))
+                rem.copy_((rem_i4[0::2] | (rem_i4[1::2] << 4)).to(torch.uint8))
+            p.copy_(bf16_bits.view(torch.float32).to(torch.bfloat16))
         else:
             new_p_fp32 = p.to(torch.float32)
             if wd != 0.0:
@@ -906,6 +1133,17 @@ class Automagic5(Automagic3):
             self._group_g_sq[gi] = None
             self._group_m_sq[gi] = None
 
+    def state_dict(self):
+        sd = super().state_dict()
+        # Omit transient bf16 Kahan remainder without mutating live self.state
+        sd["state"] = {
+            k: {sk: sv for sk, sv in v.items() if sk != "kahan_rem"}
+            if isinstance(v, dict)
+            else v
+            for k, v in sd["state"].items()
+        }
+        return sd
+
     def load_state_dict(self, state_dict):
         # Capture exact fp32 scalars before base load_state_dict casts fp state to param.dtype
         saved_state = state_dict.get("state", {})
@@ -944,8 +1182,8 @@ class Automagic5(Automagic3):
                 if not st:
                     continue
                 orig = param_saved_state.get(p) or {}
-                # Drop any legacy v3/v4 keys if resuming across optimizer versions
-                for old_key in ("sign_history", "hist_idx", "hist_fill", "sens_ref"):
+                # Drop legacy v3/v4 keys and transient Kahan remainder on resume
+                for old_key in ("sign_history", "hist_idx", "hist_fill", "sens_ref", "kahan_rem"):
                     st.pop(old_key, None)
 
                 if isinstance(st.get("lr"), torch.Tensor):
