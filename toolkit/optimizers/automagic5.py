@@ -258,12 +258,14 @@ if _HAS_TRITON:
             p_val = tl.load(p_ptr + offs, mask=mask, other=0.0).to(tl.float32)
             if DTYPE_CODE == 1 and KAHAN_BITS == 16:
                 rem = tl.load(rem_ptr + offs, mask=mask, other=0).to(tl.int32)
-                p_bits = p_val.to(tl.int32, bitcast=True) + rem
-                p_val = p_bits.to(tl.float32, bitcast=True)
+                p_i32 = p_val.to(tl.int32, bitcast=True)
+                rem = tl.where((p_i32 & 0x7FFFFFFF) == 0, 0, rem)
+                p_val = (p_i32 + rem).to(tl.float32, bitcast=True)
             elif DTYPE_CODE == 1 and KAHAN_BITS == 8:
                 rem = tl.load(rem_ptr + offs, mask=mask, other=0).to(tl.int32)
-                p_bits = p_val.to(tl.int32, bitcast=True) + (rem << 8)
-                p_val = p_bits.to(tl.float32, bitcast=True)
+                p_i32 = p_val.to(tl.int32, bitcast=True)
+                rem = tl.where((p_i32 & 0x7FFFFFFF) == 0, 0, rem)
+                p_val = (p_i32 + (rem << 8)).to(tl.float32, bitcast=True)
 
             upd_w = step_dir + wd * p_val if HAS_WD else step_dir
             new_p = p_val - lr * upd_w
@@ -367,7 +369,9 @@ if _HAS_TRITON:
             tl.store(upd_ptr + e_offs, m_new_e, mask=mask_e)
             step_e = m_new_e if USE_MOMENTUM else u_e
             p_e = tl.load(p_ptr + e_offs, mask=mask_e, other=0.0).to(tl.float32)
-            p_e = (p_e.to(tl.int32, bitcast=True) + (rem_e << 12)).to(tl.float32, bitcast=True)
+            pe_i32 = p_e.to(tl.int32, bitcast=True)
+            rem_e = tl.where((pe_i32 & 0x7FFFFFFF) == 0, 0, rem_e)
+            p_e = (pe_i32 + (rem_e << 12)).to(tl.float32, bitcast=True)
             new_e = p_e - lr * (step_e + wd * p_e if HAS_WD else step_e)
             b_e = new_e.to(tl.uint32, bitcast=True)
             b20_e = (b_e + (tl.randint(seed, e_offs).to(tl.uint32) & 0xFFF)) & 0xFFFFF000
@@ -382,7 +386,9 @@ if _HAS_TRITON:
             tl.store(upd_ptr + o_offs, m_new_o, mask=mask_o)
             step_o = m_new_o if USE_MOMENTUM else u_o
             p_o = tl.load(p_ptr + o_offs, mask=mask_o, other=0.0).to(tl.float32)
-            p_o = (p_o.to(tl.int32, bitcast=True) + (rem_o << 12)).to(tl.float32, bitcast=True)
+            po_i32 = p_o.to(tl.int32, bitcast=True)
+            rem_o = tl.where((po_i32 & 0x7FFFFFFF) == 0, 0, rem_o)
+            p_o = (po_i32 + (rem_o << 12)).to(tl.float32, bitcast=True)
             new_o = p_o - lr * (step_o + wd * p_o if HAS_WD else step_o)
             b_o = new_o.to(tl.uint32, bitcast=True)
             b20_o = (b_o + (tl.randint(seed, o_offs).to(tl.uint32) & 0xFFF)) & 0xFFFFF000
@@ -534,20 +540,24 @@ class Automagic5(Automagic3):
        col 0 before Adafactor's factored second moment, reflects back, and
        normalizes each tensor's update to unit RMS.
 
-    2. Pooled raw-gradient cosine-SNR lr controller (fixes v4's explosion).
-       Each element keeps a 64-step EMA of its unit updates (``recent_move``),
-       stored as per-tensor symmetric int8 with unbiased stochastic rounding
-       (1 byte/param, matching v3's memory footprint). Before updating
-       ``recent_move``, each step accumulates the group-wide cosine between
-       the raw gradient and ``recent_move``:
+    2. Pooled raw-gradient cosine-SNR lr controller + 1-buffer momentum
+       (fixes v4's explosion and sharp-crevice stalling).
+       Each element keeps a single symmetric int8 EMA of its unit updates
+       (``recent_move``, unbiased stochastic rounding, 1 byte/param). When
+       ``beta1 > 0`` (default 0.9), that buffer serves as both the
+       un-renormalized momentum step and the ~10-step alignment tracker
+       (``move_decay`` is only used when ``beta1 == 0`` for momentum-free
+       stepping). Before updating ``recent_move``, each step accumulates the
+       pooled raw-gradient alignment against ``recent_move`` normalized by the
+       per-tensor Cauchy-Schwarz bound:
 
-           group_cos = sum(raw_grad * recent_move) / sqrt(sum(raw_grad^2) * sum(recent_move^2))
+           group_obs = sum(raw_grad * recent_move) / sum(norm(raw_grad) * norm(recent_move))
 
        Raw gradients weight tensors by true loss impact and ignore flat/
        loss-invariant drift (e.g. softmax row shifts); normalizing by the
        step's own norms makes it invariant to 100x loss-weight spikes.
        An 8-step EMA SNR (``mean / sqrt(mean_sq)``, strictly in [-1, 1] with
-       zero bias on pure noise) multiplicatively nudges the shared group lr:
+       zero bias on pure noise) multiplicatively nudges the shared pool lr:
 
            lr *= exp(snr * lr_rate)
 
@@ -836,7 +846,8 @@ class Automagic5(Automagic3):
                 new_v_vec.mul_(torch.where(torch.dot(new_v_vec, dom_v) >= 0.0, 1.0, -1.0))
                 u_norm = new_u.norm()
                 v_norm = new_v_vec.norm()
-                dir_alpha = 1.0 - self.dir_decay
+                # Seed directions directly on step 0 so [0, 0] doesn't absorb a startup spike
+                dir_alpha = 1.0 if step == 0 else (1.0 - self.dir_decay)
                 u_w = dir_alpha * (u_norm > 1e-12).to(torch.float32)
                 v_w = dir_alpha * (v_norm > 1e-12).to(torch.float32)
                 new_dom_u = dom_u * (1.0 - u_w) + (new_u / u_norm.clamp(min=1e-12)) * u_w
@@ -1059,7 +1070,7 @@ class Automagic5(Automagic3):
                 new_v.mul_(torch.where(torch.dot(new_v, dom_v) >= 0.0, 1.0, -1.0))
                 u_norm = new_u.norm()
                 v_norm = new_v.norm()
-                dir_alpha = 1.0 - self.dir_decay
+                dir_alpha = 1.0 if step == 0 else (1.0 - self.dir_decay)
                 u_w = dir_alpha * (u_norm > 1e-12).to(torch.float32)
                 v_w = dir_alpha * (v_norm > 1e-12).to(torch.float32)
                 dom_u.mul_(1.0 - u_w).add_(
@@ -1118,16 +1129,21 @@ class Automagic5(Automagic3):
         elif p.dtype == torch.bfloat16 and self.kahan_bits > 0:
             rem = self._get_kahan_rem(p, state)
             p_bits = p.to(torch.float32).view(torch.int32)
+            # Zero stale remainder when weight is +/-0.0 to avoid int32 underflow into NaN -> 0 freeze
+            nz = (p_bits & 0x7FFFFFFF) != 0
             if self.kahan_bits == 16:
-                new_p_fp32 = (p_bits + rem.to(torch.int32)).view(torch.float32)
+                rem_i32 = torch.where(nz, rem.to(torch.int32), 0)
+                new_p_fp32 = (p_bits + rem_i32).view(torch.float32)
             elif self.kahan_bits == 8:
-                new_p_fp32 = (p_bits + (rem.to(torch.int32) << 8)).view(torch.float32)
+                rem_i32 = torch.where(nz, rem.to(torch.int32) << 8, 0)
+                new_p_fp32 = (p_bits + rem_i32).view(torch.float32)
             else:
                 packed = rem.to(torch.int32)
                 lo = ((packed & 0xF) ^ 8) - 8
                 hi = (((packed >> 4) & 0xF) ^ 8) - 8
                 rem_flat = torch.stack((lo, hi), dim=-1).reshape(-1)[: p.numel()].view_as(p)
-                new_p_fp32 = (p_bits + (rem_flat << 12)).view(torch.float32)
+                rem_i32 = torch.where(nz, rem_flat << 12, 0)
+                new_p_fp32 = (p_bits + rem_i32).view(torch.float32)
             if wd != 0.0:
                 step_dir.add_(new_p_fp32, alpha=wd)
             new_p_fp32.addcmul_(step_dir, lr_t, value=-1.0)
