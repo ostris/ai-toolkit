@@ -195,6 +195,7 @@ class MossImageModel(BaseModel):
         self.kv_cache = bool(kw.get("kv_cache", False))
         self.encode_control_in_text_embeddings = self.is_edit
         self.has_multiple_control_images = self.is_edit
+        self.batch_control_text_embeddings = self.is_edit
         self.use_raw_control_images = self.is_edit
         self.image_processor = None
 
@@ -534,22 +535,28 @@ class MossImageModel(BaseModel):
             enable_thinking=True,
         )
 
-    def _encode_with_images(self, text: str, images: List[torch.Tensor]) -> torch.Tensor:
-        """Prompt with references ahead of it (``Picture N: <vision>``, the
-        Qwen-Image-Edit-Plus layout) -> (L, 4096) final states."""
-        pixels = self.image_processor(
-            images=self._prep_vlm_images(images), return_tensors="pt", do_rescale=False
-        )
+    def _encode_with_images(
+        self, texts: List[str], images: List[List[torch.Tensor]]
+    ) -> List[torch.Tensor]:
+        """Prompts with references ahead of them (``Picture N: <vision>``, the
+        Qwen-Image-Edit-Plus layout) -> per-prompt (L_i, 4096) final states
+        from ONE right-padded forward, exact like encode_text_batch: each
+        row's M-RoPE positions come from its own grids and the pads trail."""
+        flat = [img for imgs in images for img in self._prep_vlm_images(imgs)]
+        pixels = self.image_processor(images=flat, return_tensors="pt", do_rescale=False)
         grid = pixels["image_grid_thw"]
         counts = (grid.prod(-1) // self.image_processor.merge_size**2).tolist()
-        content = "".join(
-            f"Picture {i + 1}: <|vision_start|>{'<|image_pad|>' * n}<|vision_end|>"
-            for i, n in enumerate(counts)
-        )
+        chats, n = [], 0
+        for text, imgs in zip(texts, images):
+            content = "".join(
+                f"Picture {i + 1}: <|vision_start|>{'<|image_pad|>' * counts[n + i]}<|vision_end|>"
+                for i in range(len(imgs))
+            )
+            n += len(imgs)
+            chats.append(self._chat(content + text))
         # no truncation: the image-pad runs must stay whole
-        input_ids = self.tokenizer(self._chat(content + text), return_tensors="pt")[
-            "input_ids"
-        ].to(self.device_torch)
+        enc = self.tokenizer(chats, return_tensors="pt", padding=True, padding_side="right")
+        input_ids = enc["input_ids"].to(self.device_torch)
         mm_token_type_ids = (input_ids == self.text_encoder.config.image_token_id).int()
         if int(mm_token_type_ids.sum()) != sum(counts):
             raise ValueError("image placeholder count does not match the image grids")
@@ -560,7 +567,8 @@ class MossImageModel(BaseModel):
             mm_token_type_ids=mm_token_type_ids,
             use_cache=False,
         )
-        return out.last_hidden_state[0]
+        lengths = enc["attention_mask"].sum(1).tolist()
+        return [out.last_hidden_state[i, :l] for i, l in enumerate(lengths)]
 
     @torch.no_grad()
     def get_prompt_embeds(self, prompt, control_images=None) -> AdvancedPromptEmbeds:
@@ -585,8 +593,7 @@ class MossImageModel(BaseModel):
             control_images = [None] * len(prompt)
 
         # text-only prompts go through ONE right-padded forward (exact, see
-        # encode_text_batch); prompts with references stay one forward each
-        # (their image-pad runs differ per prompt)
+        # encode_text_batch); prompts with references through another
         embeds: List[Optional[torch.Tensor]] = [None] * len(prompt)
         text_only = [i for i, images in enumerate(control_images) if not images]
         if text_only:
@@ -599,9 +606,13 @@ class MossImageModel(BaseModel):
             )
             for i, st in zip(text_only, states):
                 embeds[i] = st.to(self.torch_dtype)
-        for i, (text, images) in enumerate(zip(prompt, control_images)):
-            if images:
-                embeds[i] = self._encode_with_images(text, images).to(self.torch_dtype)
+        with_images = [i for i, images in enumerate(control_images) if images]
+        if with_images:
+            states = self._encode_with_images(
+                [prompt[i] for i in with_images], [control_images[i] for i in with_images]
+            )
+            for i, st in zip(with_images, states):
+                embeds[i] = st.to(self.torch_dtype)
         return AdvancedPromptEmbeds(text_embeds=embeds)
 
     def get_loss_target(self, *args, **kwargs):

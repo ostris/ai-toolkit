@@ -199,6 +199,9 @@ class BaseModel:
         self.require_pixel_tensor_cache = False
         # control images will come in as a list for encoding some things if true
         self.has_multiple_control_images = False
+        # get_prompt_embeds takes a list of prompts with one list of control images
+        # each (no target_size), so text embedding caching can batch them
+        self.batch_control_text_embeddings = False
         # do not resize control images
         self.use_raw_control_images = False
         # defines if the model supports model paths. Only some will

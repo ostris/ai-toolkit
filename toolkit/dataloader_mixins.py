@@ -1904,6 +1904,19 @@ class ArgBreakMixin:
         pass
 
 
+def _load_control_images(paths):
+    """0-1 (1, C, H, W) CPU tensors; images that fail to load are skipped"""
+    images = []
+    for path in paths:
+        try:
+            img = exif_transpose(Image.open(path).convert("RGB"))
+            images.append(TF.to_tensor(img).unsqueeze(0))
+        except Exception as e:
+            print_acc(f"Error: {e}")
+            print_acc(f"Error loading control image: {path}")
+    return images
+
+
 def _latent_to_uint8(latent: torch.Tensor) -> torch.Tensor:
     # pixel-space latents in [-1, 1] -> uint8 0..255 for compact caching
     return ((latent.float().clamp(-1, 1) + 1.0) * 127.5).round().to(torch.uint8)
@@ -2561,8 +2574,10 @@ class TextEmbeddingCachingMixin:
 
             # plain-text prompts are encoded TEXT_EMBED_CACHE_BATCH per forward: a 9B text
             # encoder at batch 1 is kernel-launch bound (~15% GPU busy)
-            pending = []  # (path, caption), plain text only
+            pending = []  # (path, caption, Future of control images or None)
             pending_paths = set()
+            # decodes control images while the text encoder runs (sd.batch_control_text_embeddings)
+            ctrl_pool = ThreadPoolExecutor(max_workers=max(1, self.dataset_config.cache_latents_num_workers))
             batch_ok = [None]  # None = untested; False = legacy PromptEmbeds, no per-item split
 
             def flush_pending():
@@ -2574,7 +2589,16 @@ class TextEmbeddingCachingMixin:
                 start = 0
                 while start < len(pending):
                     chunk = pending[start:start + size]
-                    embeds = self.sd.encode_prompt([c for _, c in chunk])
+                    captions = [c for _, c, _ in chunk]
+                    if any(f is not None for _, _, f in chunk):
+                        ctrl = [
+                            [] if f is None
+                            else [img.to(self.sd.device_torch, dtype=self.sd.torch_dtype) for img in f.result()]
+                            for _, _, f in chunk
+                        ]
+                        embeds = self.sd.encode_prompt(captions, control_images=ctrl)
+                    else:
+                        embeds = self.sd.encode_prompt(captions)
                     if isinstance(embeds, AdvancedPromptEmbeds):
                         batch_ok[0] = True
                         parts = AdvancedPromptEmbeds.split_prompt_embeds(embeds, len(chunk))
@@ -2584,7 +2608,7 @@ class TextEmbeddingCachingMixin:
                         batch_ok[0] = False
                         size = 1
                         continue  # redo this chunk one prompt at a time
-                    for (path, _), part in zip(chunk, parts):
+                    for (path, _, _), part in zip(chunk, parts):
                         part.save(path)
                     del embeds, parts
                     start += len(chunk)
@@ -2628,29 +2652,26 @@ class TextEmbeddingCachingMixin:
                         did_move = True
 
                     control_video_paths = getattr(file_item, 'control_video_paths', None) or []
-                    if file_item.encode_control_in_text_embeddings and (
+                    control_path_list = file_item.control_path
+                    if control_path_list is None:
+                        control_path_list = []
+                    elif not isinstance(control_path_list, list):
+                        control_path_list = [control_path_list]
+                    ctrl_future = None  # control images loading in ctrl_pool, encoded batched
+                    if (
+                        self.sd.batch_control_text_embeddings
+                        and file_item.encode_control_in_text_embeddings
+                        and len(control_path_list) > 0
+                        and len(control_video_paths) == 0
+                    ):
+                        ctrl_future = ctrl_pool.submit(_load_control_images, control_path_list)
+                    if ctrl_future is None and file_item.encode_control_in_text_embeddings and (
                         file_item.control_path is not None or len(control_video_paths) > 0
                     ):
-                        ctrl_img_list = []
-                        control_path_list = file_item.control_path
-                        if control_path_list is None:
-                            control_path_list = []
-                        elif not isinstance(control_path_list, list):
-                            control_path_list = [control_path_list]
-                        for i in range(len(control_path_list)):
-                            try:
-                                img = Image.open(control_path_list[i]).convert("RGB")
-                                img = exif_transpose(img)
-                                # convert to 0 to 1 tensor
-                                img = (
-                                    TF.to_tensor(img)
-                                    .unsqueeze(0)
-                                    .to(self.sd.device_torch, dtype=self.sd.torch_dtype)
-                                )
-                                ctrl_img_list.append(img)
-                            except Exception as e:
-                                print_acc(f"Error: {e}")
-                                print_acc(f"Error loading control image: {control_path_list[i]}")
+                        ctrl_img_list = [
+                            img.to(self.sd.device_torch, dtype=self.sd.torch_dtype)
+                            for img in _load_control_images(control_path_list)
+                        ]
                         # control VIDEOS ride into the presentation by path (models
                         # with supports_video_control_images turn them into
                         # timestamped vision blocks); images first, then videos.
@@ -2720,7 +2741,8 @@ class TextEmbeddingCachingMixin:
                         for path, caption in encode_targets:
                             if path not in pending_paths:
                                 pending_paths.add(path)
-                                pending.append((path, caption))
+                                # dropout embeds are plain text
+                                pending.append((path, caption, None if path in dropout_target_paths else ctrl_future))
                         if len(pending) >= 4 * TEXT_EMBED_CACHE_BATCH:
                             flush_pending()
                 if getattr(file_item, 'dopsd_self_ref', False):
@@ -2773,6 +2795,7 @@ class TextEmbeddingCachingMixin:
                     self.file_list.pin(rid, file_item)
                 i += 1
             flush_pending()
+            ctrl_pool.shutdown()
             # every item got these; built items take them from here
             self.file_list.shared.update(
                 latent_load_device=self.sd.device,
