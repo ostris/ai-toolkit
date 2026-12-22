@@ -1,6 +1,8 @@
 """Which code cells are masked (training) or locked first (sampling): a Halton sequence over
 (row, col, group), so the known cells are spread evenly over the image and over each position's
-codes. And the straight through digits the decoded-image loss reads."""
+codes. by_group: group by group instead, for a tokenizer whose code groups are coarse to fine, so
+every position's first code is known before any second code; inside a group the positions follow a
+Halton sequence over (row, col). And the straight through digits the decoded-image loss reads."""
 
 from typing import Dict, Optional, Sequence
 
@@ -29,34 +31,45 @@ def _halton_points(count: int, device) -> torch.Tensor:
     return have[:, :count]  # (3, count)
 
 
-def halton_rank(h: int, w: int, groups: int, batch: int, generator: Optional[torch.Generator] = None, device=None) -> torch.Tensor:
+def _first_landing(points: torch.Tensor, sizes: Sequence[int], draw: dict, device) -> torch.Tensor:
+    """points (d, count), sizes: the d axis lengths of a grid -> (prod(sizes),) per cell (row major)
+    the index of the first point that lands on it, under a random shift (Cranley-Patterson), so the
+    seed changes the order but not its spread."""
+    count, n = points.shape[1], 1
+    shifted = (points + torch.rand(len(sizes), 1, **draw).to(device)) % 1
+    coords = (shifted * torch.tensor(sizes, dtype=torch.float64, device=device)[:, None]).long()
+    cell = torch.zeros(count, dtype=torch.long, device=device)
+    for axis, size in enumerate(sizes):
+        cell, n = cell * size + coords[axis], n * size
+    # a cell the sequence never reached goes last, in random order
+    first = count + torch.rand(n, **draw).to(device)
+    first.scatter_reduce_(0, cell, torch.arange(count, dtype=torch.float64, device=device), reduce="amin")
+    return first
+
+
+def halton_rank(h: int, w: int, groups: int, batch: int, generator: Optional[torch.Generator] = None, device=None, by_group: bool = False) -> torch.Tensor:
     """(B, n) rank per cell, cell = (y * w + x) * groups + g: when a Halton sequence in (row, col,
-    group) first lands on it, under a random shift per row (Cranley-Patterson), so the seed changes
-    the order but not its spread. Lower locks first. device None = the CPU, with the generator's draws."""
+    group) first lands on it. Lower locks first. by_group: all of group 0 before any of group 1, and
+    so on; inside a group the positions go in the order of a Halton sequence in (row, col), its own
+    per group. device None = the CPU, with the generator's draws."""
     device = torch.device("cpu" if device is None else device)
-    n = h * w * groups
-    count = 8 * n
-    points = _halton_points(count, device)
-    sizes = torch.tensor([h, w, groups], dtype=torch.float64, device=device)[:, None]
     # the generator is a CPU one: its draws are made there
     draw = {"dtype": torch.float64, "generator": generator} if generator is not None or device.type == "cpu" else {"dtype": torch.float64, "device": device}
-    ranks = []
-    for _ in range(batch):
-        shifted = (points + torch.rand(3, 1, **draw).to(device)) % 1
-        y, x, g = (shifted * sizes).long().unbind(0)
-        cell = (y * w + x) * groups + g
-        # a cell the sequence never reached goes last, in random order
-        first = count + torch.rand(n, **draw).to(device)
-        first.scatter_reduce_(0, cell, torch.arange(count, dtype=torch.float64, device=device), reduce="amin")
-        ranks.append(first)
-    return torch.stack(ranks)
+    if not by_group:
+        points = _halton_points(8 * h * w * groups, device)
+        return torch.stack([_first_landing(points, (h, w, groups), draw, device) for _ in range(batch)])
+    positions = h * w
+    points = _halton_points(8 * positions, device)[:2]
+    order = torch.stack([_first_landing(points, (h, w), draw, device).argsort().argsort() for _ in range(batch * groups)])
+    rank = order.view(batch, groups, positions) + positions * torch.arange(groups, device=device)[None, :, None]
+    return rank.transpose(1, 2).reshape(batch, positions * groups)
 
 
-def halton_mask(fraction: torch.Tensor, h: int, w: int, groups: int, device) -> torch.Tensor:
+def halton_mask(fraction: torch.Tensor, h: int, w: int, groups: int, device, by_group: bool = False) -> torch.Tensor:
     """fraction (B, 1) of each row to mask -> (B, n) bool: the cells the sampler locks first stay
     known, the rest are masked. At least one cell is masked per row."""
     n = h * w * groups
-    position = halton_rank(h, w, groups, fraction.shape[0], device=device).argsort(1).argsort(1)
+    position = halton_rank(h, w, groups, fraction.shape[0], device=device, by_group=by_group).argsort(1).argsort(1)
     return position >= n - (fraction * n).round().clamp(1, n)
 
 

@@ -43,6 +43,14 @@ model_kwargs:
     use_as_control_chance    training: the chance (default 0) that an image without a control image
                              is used as its own image prompt in place of its caption. Logged as
                              ar/control_rows, the share of the batch's images with an image prompt.
+    lock_by_group            false (default): the Halton order is over (row, col, group), the known
+                             cells spread over the image and over each position's codes. true: group
+                             by group, for a tokenizer whose code groups are coarse to fine: every
+                             position's first code, then every second code, and so on, each group in
+                             its own Halton order over the image. Training masks and the sampler both
+                             follow it, so a training image has its first groups known in full, one
+                             in part and the rest masked. A model samples well only in the order it
+                             was trained with: the released preview is false.
 """
 
 import glob
@@ -131,6 +139,7 @@ class OstrisMGITModel(BaseModel):
         self.sample_temperature = float(kw.get("sample_temperature", 1.0))
         self.sample_temperature_end = float(kw.get("sample_temperature_end", 0.2))
         self.use_as_control_chance = float(kw.get("use_as_control_chance", 0.0) or 0.0)
+        self.lock_by_group = bool(kw.get("lock_by_group", False))
         if not 0.0 <= self.use_as_control_chance <= 1.0:
             raise ValueError(f"{self.arch}: use_as_control_chance must be from 0 to 1, got {kw.get('use_as_control_chance')!r}")
         # outside the module tree: never trained or quantized
@@ -215,6 +224,7 @@ class OstrisMGITModel(BaseModel):
         self.code_tokenizer = code_tokenizer
         self.print_and_status_update(
             f"ostris_mgit: FSQ {list(cfg.levels)} = {cfg.codebook_size} codes, {cfg.groups} per {self.code_px} px, {side}x{side} x {cfg.groups} cells per token"
+            f"{', codes lock group by group' if self.lock_by_group else ''}"
         )
 
     # ------------------------------------------------------------------
@@ -351,7 +361,7 @@ class OstrisMGITModel(BaseModel):
         fraction = self.timestep_shift * u / (1 + (self.timestep_shift - 1) * u)
         if self.first_timestep_chance > 0:
             fraction = torch.where(torch.rand(batch, 1, device=device) < self.first_timestep_chance, torch.ones_like(fraction), fraction)
-        return halton_mask(fraction, h, w, groups, device)
+        return halton_mask(fraction, h, w, groups, device, self.lock_by_group)
 
     def _masked_ce(self, states: torch.Tensor, targets: torch.Tensor, digits: bool) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """(N, head_dim) states / (N,) targets -> (the per-cell CE, with digits the per-cell
@@ -449,7 +459,7 @@ class OstrisMGITModel(BaseModel):
         codes = torch.zeros((1, n), dtype=torch.long, device=device)
         locked = torch.zeros(n, dtype=torch.bool, device=device)
         # a fixed rank per cell: lower locks first
-        rank = halton_rank(cell_h, cell_w, groups, 1, generator)[0].to(device)
+        rank = halton_rank(cell_h, cell_w, groups, 1, generator, by_group=self.lock_by_group)[0].to(device)
         steps = max(1, min(int(steps), n))
         for s in tqdm(range(steps), desc="  codes", leave=False, dynamic_ncols=True):
             free = (~locked).nonzero().flatten()
