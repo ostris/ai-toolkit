@@ -687,7 +687,7 @@ class MinimaxH3Model(BaseModel):
                 self.text_encoder,
                 self.tokenizer,
                 self.processor,
-                p.strip(),
+                (p if isinstance(p, str) else "").strip(),
                 keyframes=keyframes,
                 device=self.device_torch,
                 dtype=self.torch_dtype,
