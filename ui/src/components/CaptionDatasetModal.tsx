@@ -107,12 +107,16 @@ export const CaptionDatasetModal: React.FC = () => {
   }, [modalInfo?.jobId]);
 
   useEffect(() => {
-    if (isGPUInfoLoaded) {
+    if (isMac()) {
+      if (gpuIDs === null) {
+        setGpuIDs('mps');
+      }
+    } else if (isGPUInfoLoaded) {
       if (gpuIDs === null && gpuList.length > 0) {
         setGpuIDs(`${gpuList[0].index}`);
       }
     }
-  }, [gpuList, isGPUInfoLoaded]);
+  }, [gpuList, isGPUInfoLoaded, gpuIDs]);
 
   const handleClose = () => {
     if (modalInfo?.onClose) {
@@ -146,7 +150,7 @@ export const CaptionDatasetModal: React.FC = () => {
         const jobId = res.data.id;
         await startJob(jobId);
         // start the queue as well
-        await startQueue(gpuIDs || '');
+        await startQueue(res.data.gpu_ids || gpuIDs || '');
         isSavingRef.current = false;
         setIsSaving(false);
         handleClose();

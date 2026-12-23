@@ -10,6 +10,7 @@ import classNames from 'classnames';
 import { startQueue, stopQueue } from '@/utils/queue';
 import { CgSpinner } from 'react-icons/cg';
 import useGPUInfo from '@/hooks/useGPUInfo';
+import { isMac } from '@/helpers/basic';
 import { openConfirm } from '@/components/ConfirmModal';
 import { deleteJob, getTotalSteps, stopJob } from '@/utils/jobs';
 import { Trash2 } from 'lucide-react';
@@ -23,7 +24,8 @@ interface JobsTableProps {
 export default function JobsTable({ onlyActive = false, job_type = null }: JobsTableProps) {
   const { jobs, status, refreshJobs } = useJobsList({ onlyActive, reloadInterval: 5000, job_type });
   const { queues, status: queueStatus, refreshQueues } = useQueueList();
-  const { gpuList, isGPUInfoLoaded } = useGPUInfo();
+  const { gpuList, isGPUInfoLoaded, isMac: isMacGpu } = useGPUInfo();
+  const onMac = isMac() || isMacGpu;
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [deleteProgress, setDeleteProgress] = useState<{ done: number; total: number } | null>(null);
 
@@ -215,13 +217,22 @@ export default function JobsTable({ onlyActive = false, job_type = null }: JobsT
     if (!isGPUInfoLoaded) return {};
     if (jobs.length === 0) return {};
     let jd: { [key: string]: { name: string; jobs: Job[] } } = {};
-    gpuList.forEach(gpu => {
-      jd[`${gpu.index}`] = { name: `${gpu.name}`, jobs: [] };
-    });
+    if (onMac) {
+      jd['mps'] = { name: gpuList[0]?.name || 'Apple Silicon (MPS)', jobs: [] };
+    } else {
+      gpuList.forEach(gpu => {
+        jd[`${gpu.index}`] = { name: `${gpu.name}`, jobs: [] };
+      });
+    }
     jd['Idle'] = { name: 'Idle', jobs: [] };
     jobs.forEach(job => {
-      const gpu = gpuList.find(gpu => job.gpu_ids?.split(',').includes(gpu.index.toString())) as GpuInfo;
-      const key = `${gpu?.index || '0'}`;
+      let key: string;
+      if (onMac || job.gpu_ids === 'mps') {
+        key = 'mps';
+      } else {
+        const gpu = gpuList.find(gpu => job.gpu_ids?.split(',').includes(gpu.index.toString())) as GpuInfo;
+        key = `${gpu?.index ?? '0'}`;
+      }
       if (['queued', 'running', 'stopping'].includes(job.status) && key in jd) {
         jd[key].jobs.push(job);
       } else {
@@ -244,7 +255,7 @@ export default function JobsTable({ onlyActive = false, job_type = null }: JobsT
       }
     });
     return jd;
-  }, [jobs, queues, isGPUInfoLoaded]);
+  }, [jobs, queues, isGPUInfoLoaded, gpuList, onMac]);
 
   let isLoading = status === 'loading' || queueStatus === 'loading' || !isGPUInfoLoaded;
 
@@ -301,7 +312,7 @@ export default function JobsTable({ onlyActive = false, job_type = null }: JobsT
                 <div className="flex items-center space-x-2 flex-1 min-w-0 py-2">
                   <h2 className="font-semibold text-white truncate">{jobsDict[gpuKey].name}</h2>
                   <span className="px-2 py-0.5 bg-gray-700 rounded-full text-xs text-gray-300 flex-shrink-0">
-                    # {queue?.gpu_ids}
+                    # {queue?.gpu_ids ?? gpuKey}
                   </span>
                 </div>
                 <div className="text-sm text-gray-300 italic flex items-center flex-shrink-0">
