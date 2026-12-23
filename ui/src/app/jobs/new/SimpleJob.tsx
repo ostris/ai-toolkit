@@ -1162,6 +1162,36 @@ export default function SimpleJob({
                 </div>
                 <div>
                   <Checkbox
+                    label="Signal Correction Noise"
+                    docKey={'train.do_signal_correction_noise'}
+                    className="pt-1"
+                    checked={jobConfig.config.process[0].train.do_signal_correction_noise || false}
+                    onChange={value => {
+                      let newValue = value == false ? undefined : value;
+                      setJobConfig(newValue, 'config.process[0].train.do_signal_correction_noise');
+                      if (!newValue) {
+                        setJobConfig(undefined, 'config.process[0].train.signal_correction_noise_scale');
+                      } else if (
+                        jobConfig.config.process[0].train.signal_correction_noise_scale === undefined ||
+                        jobConfig.config.process[0].train.signal_correction_noise_scale === null
+                      ) {
+                        setJobConfig(0.1, 'config.process[0].train.signal_correction_noise_scale');
+                      }
+                    }}
+                  />
+                  {jobConfig.config.process[0].train.do_signal_correction_noise && (
+                    <NumberInput
+                      label="Signal Correction Noise Scale"
+                      className="pt-2"
+                      value={jobConfig.config.process[0].train.signal_correction_noise_scale ?? 0.1}
+                      onChange={value => setJobConfig(value, 'config.process[0].train.signal_correction_noise_scale')}
+                      placeholder="eg. 0.1"
+                      min={0}
+                    />
+                  )}
+                </div>
+                <div>
+                  <Checkbox
                     label="Pool Datasets"
                     docKey={'train.pool_datasets'}
                     className="pt-1"

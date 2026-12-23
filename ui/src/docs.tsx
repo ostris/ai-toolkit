@@ -331,6 +331,27 @@ const docs: { [key: string]: ConfigDoc } = {
       </>
     ),
   },
+  'train.do_signal_correction_noise': {
+    title: 'Signal Correction Noise',
+    description: (
+      <>
+        Signal Correction Noise mixes a scaled, inverted copy of the target latent into the training noise before
+        adding it to the image. The goal is to force the model to produce a stronger, more decisive signal in its
+        predictions.
+        <br />
+        <br />
+        During normal training, the noisy input already contains part of the clean image, which lets the model lean on
+        that existing signal rather than pushing hard toward the target. By subtracting a portion of the latent from
+        the noise, the model has to work harder to recover the image and counter the inverted signal, resulting in
+        stronger signal output at inference.
+        <br />
+        <br />
+        The strength is automatically tapered by timestep so that it drops to zero at pure noise and never inverts the
+        noisy input itself. Signal Correction Noise Scale controls how strong the effect is (default 0.1). Higher
+        values push the model harder, but setting it too high can cause oversaturation or instability.
+      </>
+    ),
+  },
   'dataset.num_repeats': {
     title: 'Num Repeats',
     description: (
