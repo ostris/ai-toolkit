@@ -59,18 +59,21 @@ export const CaptionDatasetModal: React.FC = () => {
 
   useFromNull(() => {
     // reset the state
-    setJobConfig(objectCopy(defaultCaptionJobConfig));
-    setActiveTab('simple');
-    setExistingJobName(null);
-    // set the path_to_caption
-    if (modalInfo?.datasetPath) {
-      setJobConfig(modalInfo.datasetPath, 'config.process[0].caption.path_to_caption');
+    const initialConfig = objectCopy(defaultCaptionJobConfig);
+    if (isMac() && initialConfig?.config?.process?.[0]) {
+      initialConfig.config.process[0].device = 'mps';
+    }
+    if (modalInfo?.datasetPath && initialConfig?.config?.process?.[0]?.caption) {
+      initialConfig.config.process[0].caption.path_to_caption = modalInfo.datasetPath;
     }
     // default the caption extension to the current header selection. Editing it
     // here only changes this job, not the header (separate state).
-    if (modalInfo?.defaultCaptionExt) {
-      setJobConfig(modalInfo.defaultCaptionExt, 'config.process[0].caption.caption_extension');
+    if (modalInfo?.defaultCaptionExt && initialConfig?.config?.process?.[0]?.caption) {
+      initialConfig.config.process[0].caption.caption_extension = modalInfo.defaultCaptionExt;
     }
+    setJobConfig(initialConfig);
+    setActiveTab('simple');
+    setExistingJobName(null);
   }, [modalInfo]);
 
   // clone existing caption job
@@ -83,6 +86,9 @@ export const CaptionDatasetModal: React.FC = () => {
           setGpuIDs(data.gpu_ids);
           const newJobConfig = JSON.parse(data.job_config);
           newJobConfig.config.name = `${newJobConfig.config.name}_copy`;
+          if (isMac() && newJobConfig?.config?.process?.[0]) {
+            newJobConfig.config.process[0].device = 'mps';
+          }
           setJobConfig(newJobConfig);
         })
         .catch(error => console.error('Error fetching caption job:', error))
@@ -99,7 +105,11 @@ export const CaptionDatasetModal: React.FC = () => {
         .then(data => {
           setGpuIDs(data.gpu_ids);
           setExistingJobName(data.name);
-          setJobConfig(JSON.parse(data.job_config));
+          const parsed = JSON.parse(data.job_config);
+          if (isMac() && parsed?.config?.process?.[0]) {
+            parsed.config.process[0].device = 'mps';
+          }
+          setJobConfig(parsed);
         })
         .catch(error => console.error('Error fetching caption job:', error))
         .finally(() => setHasLoadedExistingJob(true));

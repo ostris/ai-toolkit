@@ -11,6 +11,7 @@ import {
   TextInput,
 } from '@/components/formInputs';
 import { CaptionJobConfig, CaptionLora } from '@/types';
+import { isMac } from '@/helpers/basic';
 import { handleCaptionerTypeChange } from '@/helpers/captionJobConfig';
 import {
   batchSizeOptions,
@@ -359,7 +360,7 @@ const CaptionSimpleJob: React.FC<Props> = ({ jobConfig, setJobConfig, gpuIDs, se
                 )}
               </>
             )}
-            {additionalSections.includes('caption.cuda_graph') && (
+            {additionalSections.includes('caption.cuda_graph') && !isMac() && (
               <Checkbox
                 label="CUDA Graph Decode"
                 checked={jobConfig.config.process[0].caption.cuda_graph ?? true}

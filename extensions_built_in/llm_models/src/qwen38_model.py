@@ -623,7 +623,8 @@ class Qwen38Generator:
     def __init__(self, model: Qwen38ForConditionalGeneration, use_cuda_graph: bool = True, draft_vocab: int = 0):
         self.model = model
         self.cfg = model.text_config
-        self.use_cuda_graph = use_cuda_graph
+        self.device = model.device
+        self.use_cuda_graph = use_cuda_graph and self.device.type == "cuda"
         # MTP drafts argmax over the first draft_vocab token ids only (0 = full vocab)
         self.draft_head = VocabPrefixHead.build(model.lm_head, draft_vocab) if draft_vocab else None
         self.cache: Optional[Qwen38Cache] = None
@@ -631,7 +632,6 @@ class Qwen38Generator:
         self.max_len = 0
         self.graphs: Dict[tuple, Tuple[torch.cuda.CUDAGraph, dict]] = {}
         self.dtype = model.model.language_model.norm.weight.dtype
-        self.device = model.device
         self.rope_table = None
         self.last_stats = {}
 
@@ -849,39 +849,59 @@ class Qwen38Generator:
         step = self._get_step(mtp_depth)
         n_steps = 0
         n_accepted = 0
-        # pipelined: step k+1 is queued before step k's result is read, so the host-side
-        # bookkeeping overlaps the GPU instead of leaving it idle at every sync. The one
-        # extra step launched after the stop condition is harmless (its state is discarded).
-        host = [torch.empty_like(self.out_buf, device="cpu", pin_memory=True) for _ in range(2)]
-        events = [torch.cuda.Event(), torch.cuda.Event()]
-        slot = 0
-        step()
-        host[slot].copy_(self.out_buf, non_blocking=True)
-        events[slot].record()
-        done = False
-        while not done:
-            nxt = slot ^ 1
+        if self.device.type == "cuda":
+            # pipelined: step k+1 is queued before step k's result is read, so the host-side
+            # bookkeeping overlaps the GPU instead of leaving it idle at every sync. The one
+            # extra step launched after the stop condition is harmless (its state is discarded).
+            host = [torch.empty_like(self.out_buf, device="cpu", pin_memory=True) for _ in range(2)]
+            events = [torch.cuda.Event(), torch.cuda.Event()]
+            slot = 0
             step()
-            host[nxt].copy_(self.out_buf, non_blocking=True)
-            events[nxt].record()
-            events[slot].synchronize()
-            res = host[slot].tolist()
-            n_steps += 1
-            if mtp_depth > 0:
-                a = res[0]
-                n_accepted += a
-                new = res[1 : a + 2]
-            else:
-                new = res[1:2]
-            for tok in new:
-                out.append(tok)
-                if tok in eos or len(out) >= max_new_tokens:
-                    done = True
-                    break
-            if progress is not None:
-                progress(len(out))
-            slot = nxt
-        torch.cuda.current_stream().synchronize()
+            host[slot].copy_(self.out_buf, non_blocking=True)
+            events[slot].record()
+            done = False
+            while not done:
+                nxt = slot ^ 1
+                step()
+                host[nxt].copy_(self.out_buf, non_blocking=True)
+                events[nxt].record()
+                events[slot].synchronize()
+                res = host[slot].tolist()
+                n_steps += 1
+                if mtp_depth > 0:
+                    a = res[0]
+                    n_accepted += a
+                    new = res[1 : a + 2]
+                else:
+                    new = res[1:2]
+                for tok in new:
+                    out.append(tok)
+                    if tok in eos or len(out) >= max_new_tokens:
+                        done = True
+                        break
+                if progress is not None:
+                    progress(len(out))
+                slot = nxt
+            torch.cuda.current_stream().synchronize()
+        else:
+            done = False
+            while not done:
+                step()
+                res = self.out_buf.tolist()
+                n_steps += 1
+                if mtp_depth > 0:
+                    a = res[0]
+                    n_accepted += a
+                    new = res[1 : a + 2]
+                else:
+                    new = res[1:2]
+                for tok in new:
+                    out.append(tok)
+                    if tok in eos or len(out) >= max_new_tokens:
+                        done = True
+                        break
+                if progress is not None:
+                    progress(len(out))
         self.last_stats = {"steps": n_steps, "tokens": len(out), "accepted_drafts": n_accepted}
         return out
 

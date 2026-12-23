@@ -74,6 +74,7 @@ class Qwen38Captioner(BaseCaptioner):
         cc = self.caption_config
         if cc.low_vram:
             print(f"[AITK] low_vram has no effect for {self.llm_label} (the weights stay resident).")
+        use_cuda_graph = cc.cuda_graph and self.device_torch.type == "cuda"
         model_config = ModelConfig(
             arch=self.llm_arch,
             name_or_path=cc.model_name_or_path,
@@ -86,7 +87,7 @@ class Qwen38Captioner(BaseCaptioner):
                 "max_pixels": cc.max_res * cc.max_res,
                 "max_new_tokens": cc.max_new_tokens + (MAX_THINKING_TOKENS if cc.thinking else 0),
                 "mtp_depth": cc.mtp_depth if cc.mtp else 0,
-                "cuda_graph": cc.cuda_graph,
+                "cuda_graph": use_cuda_graph,
                 "vision_bf16": cc.vision_bf16,
                 "video_fps": cc.video_fps,
             },
@@ -99,7 +100,7 @@ class Qwen38Captioner(BaseCaptioner):
         self.model = llm.model
         self.processor = llm.processor
         mode = f"MTP depth {cc.mtp_depth}" if cc.mtp else "plain decode"
-        print(f"[AITK] {self.llm_label} ready: {mode}, cuda graphs {'on' if cc.cuda_graph else 'off'}")
+        print(f"[AITK] {self.llm_label} ready: {mode}, cuda graphs {'on' if use_cuda_graph else 'off'}")
 
     def maybe_compile_models(self):
         # the decode step is already a captured CUDA graph; torch.compile would only
