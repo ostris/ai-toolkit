@@ -352,6 +352,21 @@ const docs: { [key: string]: ConfigDoc } = {
       </>
     ),
   },
+  'train.gradient_checkpointing': {
+    title: 'Gradient Checkpointing',
+    description: (
+      <>
+        Enabled by default. Gradient Checkpointing dramatically reduces VRAM usage during training by discarding
+        intermediate activations during the forward pass and recomputing them during the backward pass instead of
+        keeping them all in GPU memory.
+        <br />
+        <br />
+        The tradeoff is extra compute on every step, which makes training slower. If you have plenty of spare VRAM,
+        turning this off can noticeably speed up training with identical results. If you run out of memory (OOM), leave
+        it enabled.
+      </>
+    ),
+  },
   'dataset.num_repeats': {
     title: 'Num Repeats',
     description: (

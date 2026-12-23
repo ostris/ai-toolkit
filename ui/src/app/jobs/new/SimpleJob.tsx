@@ -1201,6 +1201,17 @@ export default function SimpleJob({
                     }}
                   />
                 </div>
+                <div>
+                  <Checkbox
+                    label="Gradient Checkpointing"
+                    docKey={'train.gradient_checkpointing'}
+                    className="pt-1"
+                    checked={jobConfig.config.process[0].train.gradient_checkpointing ?? true}
+                    onChange={value => {
+                      setJobConfig(value, 'config.process[0].train.gradient_checkpointing');
+                    }}
+                  />
+                </div>
               </div>
             </Card>
           )}
