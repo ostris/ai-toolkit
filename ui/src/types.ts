@@ -351,7 +351,7 @@ export interface CaptionProcessConfig {
     layer_offloading?: boolean;
     layer_offloading_percent?: number;
     loras?: CaptionLora[];
-    // Qwen3.8 captioner
+    // Qwen3.8 / Muse Glimmer captioners
     mtp?: boolean;
     mtp_depth?: number;
     cuda_graph?: boolean;

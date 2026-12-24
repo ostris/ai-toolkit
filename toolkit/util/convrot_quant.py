@@ -311,6 +311,32 @@ def _triton_available() -> bool:
     return _triton_ok
 
 
+_kernel_ok = {}
+
+
+@torch._dynamo.assume_constant_result
+def kernel_usable(name: str, device, probe) -> bool:
+    """Whether a fused kernel works on this device, decided once per device by running it:
+    probe(device) returns True when the kernel's output matches the plain torch math. A
+    "cuda" tensor can be on a GPU the kernel does not compile or run on (AMD through ROCm,
+    an old card, a triton build without support for a new one)."""
+    device = torch.device(device)
+    if device.type != "cuda" or not _triton_available():
+        return False
+    key = (name, device.index)
+    if key not in _kernel_ok:
+        reason = "its output is wrong"
+        try:
+            with torch.no_grad():
+                ok = bool(probe(device))
+        except Exception as e:
+            ok, reason = False, f"{type(e).__name__}: {str(e).splitlines()[0][:200] if str(e) else ''}"
+        _kernel_ok[key] = ok
+        if not ok:
+            print_acc(f"The fused {name} kernel is not usable on {device} ({reason}). Using plain torch ops instead: slower, equivalent output.")
+    return _kernel_ok[key]
+
+
 def _import_triton():
     """Lazy triton import for the kernel builders. The names are ALSO published
     as module globals: older triton versions resolve a jit kernel's free
@@ -1481,7 +1507,7 @@ class ConvRotInt8Quantizer(OstrisQuantizer):
             q.dtype == torch.int8
             and q.is_contiguous()
             and module.in_features % 4 == 0
-            and _triton_available()
+            and kernel_usable("int8 decode", x.device, _probe_int8_gemv)
         )
 
     def prepare_act(self, module, x: torch.Tensor):
@@ -2309,6 +2335,14 @@ def _int8_gemv_prepared_op(
         num_warps=warps, num_stages=3,
     )
     return out[:m]
+
+
+def _probe_int8_gemv(device) -> bool:
+    x = torch.arange(-64, 64, device=device).to(torch.int8).view(2, 64)
+    w = (torch.arange(16 * 64, device=device) * 37 % 255 - 127).to(torch.int8).view(16, 64)
+    one = torch.ones(16, device=device)
+    out = _int8_gemv_prepared_op(x, one[:2], w, one.view(torch.uint8), None, 2, "float32")
+    return torch.equal(out, x.float() @ w.float().t())
 
 
 @_int8_gemv_prepared_op.register_fake

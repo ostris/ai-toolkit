@@ -13,6 +13,8 @@ export interface CaptionOption {
     supportsLoras?: boolean;
     // compile is a no-op for this captioner (its decode is already CUDA-graphed)
     noCompile?: boolean;
+    // draft depths this captioner offers instead of the shared mtpDepthOptions
+    mtpDepthOptions?: SelectOption[];
     // label of the Recaption checkbox when the captioner writes something other than captions
     recaptionLabel?: string;
     // LoRAs published for this model, offered in the LoRA browser alongside
@@ -101,6 +103,14 @@ const mossMusicTagsPrompt = "Describe this music as a single line of comma-separ
 // Users can tweak this for dataset-specific guidance without altering the fixed
 // output contract, element/background rules, or bbox format.
 const defaultIdeogramCaptionPrompt = "Describe only what is actually visible in the image — never invent, add, or infer content that is not present. Identify the medium (photograph, illustration, 3D render, or graphic design) and name any recognizable people, brands, characters, or landmarks. Be decisive and specific: commit to one concrete value per attribute (one color, one material, one pose) and avoid hedging. Transcribe every piece of legible text verbatim.";
+
+// tokens the DFlash drafter proposes per step
+const dflashDepthOptions: SelectOption[] = [
+    { value: '3', label: '3' },
+    { value: '5', label: '5' },
+    { value: '7', label: '7 (default)' },
+    { value: '15', label: '15' },
+];
 
 export const captionerTypes: CaptionOption[] = [
     {
@@ -358,6 +368,56 @@ export const captionerTypes: CaptionOption[] = [
         name_or_path_options: [
             { value: 'Comfy-Org/Qwen3.8-27B/text_encoders/qwen3.8_27b_w4a8.safetensors', label: 'Comfy-Org/Qwen3.8-27B (W4A8)' },
             { value: 'Qwen/Qwen3.8-27B', label: 'Qwen/Qwen3.8-27B (bf16, quantized on load)' },
+        ],
+        captionPrompts: {
+            'General (image)': defaultImageCaptionPrompt,
+            'General (video)': defaultVideoCaptionPrompt,
+            'MiniMax H4 T2V': minimaxT2VCaptionPrompt,
+            'MiniMax H4 Image': minimaxImageCaptionPrompt,
+        },
+        additionalSections: [
+            'caption.caption_prompt',
+            'caption.system_prompt',
+            'caption.max_res',
+            'caption.max_new_tokens',
+            'caption.video_fps',
+            'caption.thinking',
+            'caption.caption_grounding',
+            'caption.mtp',
+            'caption.cuda_graph',
+            'caption.vision_bf16',
+        ],
+    },
+    {
+        name: 'MuseGlimmerCaptioner',
+        label: 'Muse Glimmer 1.5 30B',
+        group: 'image/video',
+        supportsLoras: true,
+        noCompile: true,
+        mtpDepthOptions: dflashDepthOptions,
+        defaults: {
+            'config.process[0].caption.loras': [[], undefined],
+            'config.process[0].caption.model_name_or_path': ['ai-toolkit/Muse-Glimmer-1.5-30B/text_encoders/muse_glimmer_1.5_30b_w4a8.safetensors', defaultNameOrPath],
+            'config.process[0].caption.extensions': [[...extensionsVideo, ...extensionsImage], defaultExtensions],
+            'config.process[0].caption.caption_prompt': [defaultImageCaptionPrompt, undefined],
+            'config.process[0].caption.max_res': [1024, undefined],
+            'config.process[0].caption.max_new_tokens': [512, undefined],
+            'config.process[0].caption.mtp': [true, undefined],
+            'config.process[0].caption.mtp_depth': [7, undefined],
+            'config.process[0].caption.cuda_graph': [true, undefined],
+            'config.process[0].caption.vision_bf16': [true, undefined],
+            'config.process[0].caption.video_fps': [2, undefined],
+            'config.process[0].caption.thinking': [false, undefined],
+            'config.process[0].caption.caption_grounding': [false, undefined],
+            'config.process[0].caption.use_existing_caption': [false, undefined],
+            // the single file is already W4A8; quantize only applies to the HF repo
+            'config.process[0].caption.quantize': [true, true],
+            'config.process[0].caption.qtype': ['convrotw4a8', defaultQtype],
+            'config.process[0].caption.compile': [false, false],
+        },
+        name_or_path_options: [
+            { value: 'ai-toolkit/Muse-Glimmer-1.5-30B/text_encoders/muse_glimmer_1.5_30b_w4a8.safetensors', label: 'ai-toolkit/Muse-Glimmer-1.5-30B (W4A8)' },
+            { value: 'meta-models/Muse-Glimmer-1.5-30B', label: 'meta-models/Muse-Glimmer-1.5-30B (bf16, quantized on load, no drafter)' },
         ],
         captionPrompts: {
             'General (image)': defaultImageCaptionPrompt,

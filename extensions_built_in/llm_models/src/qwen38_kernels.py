@@ -5,7 +5,27 @@ falls back to the eager formulation under autograd or off the GPU."""
 
 import torch
 
+from toolkit.util.convrot_quant import kernel_usable
+
 _kernels = None
+
+
+def _probe(device) -> bool:
+    """rmsnorm, add + rmsnorm and swiglu against the eager math."""
+    x = torch.linspace(-2, 3, 2 * 64, device=device).view(2, 64)
+    w = torch.linspace(0, 1, 64, device=device)
+    want = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6) * (1 + w)
+    hn, y = _add_rmsnorm_op(x * 0.25, x * 0.75, w, 1e-6, True)
+    return (
+        torch.allclose(_rmsnorm_op(x, w, 1e-6, True), want, atol=1e-5)
+        and torch.allclose(hn, x)
+        and torch.allclose(y, want, atol=1e-5)
+        and torch.allclose(_swiglu_op(x, x), torch.nn.functional.silu(x) * x, atol=1e-5)
+    )
+
+
+def fused_ok(x: torch.Tensor) -> bool:
+    return x.is_cuda and not torch.is_grad_enabled() and kernel_usable("norm / SwiGLU", x.device, _probe)
 
 
 def _get():
@@ -163,7 +183,7 @@ def _rmsnorm_fake(x, weight, eps, add_one):
 
 def rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float, add_one: bool = True) -> torch.Tensor:
     """Fused RMSNorm when no gradient is needed; eager fp32 math otherwise."""
-    if x.is_cuda and not torch.is_grad_enabled() and x.shape[-1] <= 16384:
+    if fused_ok(x) and x.shape[-1] <= 16384:
         return _rmsnorm_op(x, weight, eps, add_one)
     xf = x.float()
     w = weight.float()
@@ -231,7 +251,7 @@ def _add_rmsnorm_fake(h, x, weight, eps, add_one):
 
 def add_rmsnorm(h: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, eps: float, add_one: bool = True):
     """(h + x, rmsnorm(h + x)): fused on the no-grad GPU path."""
-    if h.is_cuda and not torch.is_grad_enabled() and h.shape[-1] <= 16384 and h.dtype == x.dtype:
+    if fused_ok(h) and h.shape[-1] <= 16384 and h.dtype == x.dtype:
         hn, y = _add_rmsnorm_op(h, x, weight, eps, add_one)
         return hn, y
     hn = h + x
@@ -255,7 +275,7 @@ def _swiglu_fake(g, u):
 
 
 def swiglu(g: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
-    if g.is_cuda and not torch.is_grad_enabled() and g.dtype == u.dtype:
+    if fused_ok(g) and g.dtype == u.dtype:
         return _swiglu_op(g, u)
     return torch.nn.functional.silu(g) * u
 

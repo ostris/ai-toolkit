@@ -231,4 +231,77 @@ export const AI_TOOLKIT_UI_MODELS: ModelArch[] = [
       </div>
     ),
   },
+  {
+    name: "muse_glimmer",
+    label: "Muse Glimmer 1.5 30B",
+    group: "llm",
+    defaults: {
+      // default updates when [selected, unselected] in the UI
+      "config.process[0].model.name_or_path": [
+        "ai-toolkit/Muse-Glimmer-1.5-30B/text_encoders/muse_glimmer_1.5_30b_w4a8.safetensors",
+        defaultNameOrPath,
+      ],
+      "config.process[0].model.quantize": [true, false],
+      "config.process[0].model.quantize_te": [false, false],
+      "config.process[0].model.low_vram": [false, false],
+      // the default file is W4A8 (int4 codebook weights, int8 activations); requesting it keeps the layers as-is
+      "config.process[0].model.qtype": ["convrotw4a8", "qfloat8"],
+      "config.process[0].train.unload_text_encoder": [false, false],
+      "config.process[0].train.noise_scheduler": ["flowmatch", "flowmatch"],
+      "config.process[0].train.batch_size": [1, 1],
+      "config.process[0].sample": [
+        defaultQwen25OmniSampleConfig,
+        defaultSampleConfig,
+      ],
+      // media is encoded on the GPU per step; the cache is optional
+      "config.process[0].datasets[x].cache_latents_to_disk": [false, true],
+      "config.process[0].datasets[x].resolution": [[1024], [512, 768, 1024]],
+      // the caption is the training target; a blank one trains nothing
+      "config.process[0].datasets[x].caption_dropout_rate": [0, 0.05],
+      "config.process[0].model.model_kwargs": [
+        { instruction: "Describe this in detail." },
+        {},
+      ],
+    },
+    disableSections: [
+      "network.conv",
+      "trigger_word",
+      "train.diff_output_preservation",
+      "train.blank_prompt_preservation",
+      "train.unload_text_encoder",
+      "slider",
+    ],
+    additionalSections: [
+      "model.model_kwargs.instruction",
+      "sample.ctrl_img",
+      "datasets.num_frames",
+    ],
+    modelNotes: (
+      <div className="space-y-2">
+        <p>
+          Muse Glimmer 1.5 30B as a text-generating vision-language model: image
+          or video in, text out. Each dataset item is a media file (jpg, png,
+          webp, mp4, ...) with a caption file next to it; the caption is the text
+          the model learns to produce for that media. Video files are used when
+          Num Frames is above 1 and are seen as frames only (no audio), two per
+          second.
+        </p>
+        <p>
+          The default weights are a single W4A8 file (4-bit codebook weights,
+          8-bit activations, about 20 GB) that ComfyUI loads too. It includes the
+          DFlash drafter, used for speculative decoding of samples
+          (<code>model_kwargs.mtp_depth</code>, tokens drafted per step, default
+          7), with CUDA-graph decode steps.
+        </p>
+        <p>
+          The instruction in <code>model_kwargs.instruction</code> is the user
+          turn for every training item; use the same wording when captioning
+          with the trained LoRA. Reasoning is off by default
+          (<code>model_kwargs.enable_thinking</code>). Batch size is 1; the LoRA
+          trains the text stack only. Watch <code>loss/ce</code>: next-token
+          cross-entropy on the caption.
+        </p>
+      </div>
+    ),
+  },
 ];

@@ -19,8 +19,8 @@ subclasses ConvRotInt8Quantizer and owns only the storage:
   - prefill / training (any M): a Triton kernel decodes int4 -> int8 grid per
     forward (a transient the size of an int8 weight), then the parent's _int_mm path.
     The training op saves only the packed codes and decodes again in the backward.
-  - decode (M <= 8): a fused Triton GEMV reads the packed nibbles, fp8 group scales
-    and codebook directly (int32 multiply-accumulate, no tensor cores), so weight
+  - decode (M <= 16): a fused Triton GEMV reads the packed nibbles, fp8 group scales
+    and codebook directly (int8 dot products, no tensor cores), so weight
     traffic per token is 4.5 bits/weight — half of convrot8. Bit-identical output.
 
 Buffers on the module (persistent=False):
@@ -40,7 +40,8 @@ from toolkit.util.convrot_quant import (
     _import_triton,
     _int8_act_quant_padded,
     _int8_epilogue,
-    _triton_available,
+    kernel_usable,
+    quantize_int8_rows,
     rotate,
 )
 
@@ -81,12 +82,21 @@ def _unpack_codes(qdata: torch.Tensor) -> torch.Tensor:
     return codes
 
 
+def _fp8_to_float(srel: torch.Tensor) -> torch.Tensor:
+    """fp8 e4m3 group scales (or their byte view) -> fp32, from a table on devices whose
+    backend has no float8 (mps)."""
+    if srel.device.type != "mps":
+        return (srel.view(torch.float8_e4m3fn) if srel.dtype == torch.uint8 else srel).float()
+    table = torch.arange(256, dtype=torch.uint8).view(torch.float8_e4m3fn).float().to(srel.device)
+    return table[srel.long()]
+
+
 def unpack_w4a8_eager(qdata: torch.Tensor, srel: torch.Tensor, codebook: torch.Tensor, group_size: int) -> torch.Tensor:
     """Reference decode of packed codes to the int8 grid (comfy_kitchen eager math)."""
     n = qdata.shape[0]
     k = srel.shape[1] * group_size
     values = codebook.float().to(qdata.device)[_unpack_codes(qdata)]
-    values = values.view(n, k // group_size, group_size) * srel.float().unsqueeze(-1)
+    values = values.view(n, k // group_size, group_size) * _fp8_to_float(srel).unsqueeze(-1)
     lo = -128.0 if W4A8_SAT else -127.0
     return values.view(n, k).round().clamp_(lo, 127).to(torch.int8)
 
@@ -127,7 +137,7 @@ def _assign_codes(normalized: torch.Tensor, codebook: torch.Tensor) -> torch.Ten
 
 def grid_levels(codebook: torch.Tensor, srel: torch.Tensor) -> torch.Tensor:
     """The int8 value each codebook level decodes to, per group: [N, G, 16]."""
-    return (codebook.float().view(1, 1, -1) * srel.float().unsqueeze(-1)).round_().clamp_(-127, 127)
+    return (codebook.float().view(1, 1, -1) * _fp8_to_float(srel).unsqueeze(-1)).round_().clamp_(-127, 127)
 
 
 @torch.no_grad()
@@ -196,6 +206,21 @@ def _get_kernels():
         )
 
     @triton.jit
+    def _grid_s8(cb_ptr, code, s, SAT: tl.constexpr):
+        # the int8-grid value of a code in a group with scale s
+        v = tl.load(cb_ptr + code) * s
+        if SAT:
+            return _sat_s8(v)
+        else:
+            return tl.clamp(libdevice.rint(v), -127.0, 127.0).to(tl.int32)
+
+    @triton.jit
+    def _dp4a(a, b, c):
+        return tl.inline_asm_elementwise(
+            "dp4a.s32.s32 $0, $1, $2, $3;", "=r,r,r,r", [a, b, c], dtype=tl.int32, is_pure=True, pack=1
+        )
+
+    @triton.jit
     def w4a8_unpack_kernel(
         q_ptr, s_ptr, cb_ptr, o_ptr,
         N, KH, G,
@@ -236,42 +261,38 @@ def _get_kernels():
         SAT: tl.constexpr,
     ):
         # decode GEMV without tensor cores: the int8-grid weight tile is decoded in
-        # registers and multiply-accumulated (int32 IMAD, exact and order independent)
-        # against the pre-quantized int8 activation rows, so the output is bit-identical
-        # to the _int_mm path. Feeding tl.dot instead costs a shared-memory layout
-        # round trip per tile and ran 3x slower on Blackwell.
+        # registers, four codes to a word, and multiply-accumulated with dp4a (exact and
+        # order independent) against the pre-quantized int8 activation rows, so the output
+        # is bit-identical to the _int_mm path. Feeding tl.dot instead costs a shared-memory
+        # layout round trip per tile and ran 3x slower on Blackwell.
         # xq [MP, K] int8 (rows >= M are zero), xs [MP] fp32 row scales, out [MP, N].
+        # K is a multiple of 16.
         pid = tl.program_id(0)
         offs_n = pid * BLOCK_N + tl.arange(0, BLOCK_N)
         mask_n = offs_n < N
         offs_m = tl.arange(0, MP)
-        KH = K // 2
+        K4 = K // 4
         G = K // 16
-        # the products accumulate over K in a [MP, BN, BK/2] register tile; one cross-lane
-        # reduction at the end instead of one per K tile (~25% faster)
-        acc_t = tl.zeros((MP, BLOCK_N, BLOCK_K // 2), tl.int32)
-        for k0 in range(0, K, BLOCK_K):
-            offs_b = k0 // 2 + tl.arange(0, BLOCK_K // 2)
-            m_b = mask_n[:, None] & (offs_b[None, :] < KH)
-            byte = tl.load(q_ptr + offs_n[:, None] * KH + offs_b[None, :], mask=m_b, other=0).to(tl.int32) & 0xFF
-            low = byte & 0xF
-            high = (byte >> 4) & 0xF
-            # group_size 16 = 8 packed bytes per fp8 group scale
-            s_u8 = tl.load(s_ptr + offs_n[:, None] * G + (offs_b // 8)[None, :], mask=m_b, other=0)
+        BK4: tl.constexpr = BLOCK_K // 4
+        q16 = q_ptr.to(tl.pointer_type(tl.int16))
+        x32 = xq_ptr.to(tl.pointer_type(tl.int32))
+        # the products accumulate over K in a [MP, BN, BK/4] register tile; one cross-lane
+        # reduction at the end instead of one per K tile
+        acc_t = tl.zeros((MP, BLOCK_N, BK4), tl.int32)
+        for k0 in range(0, K4, BK4):
+            offs_k = k0 + tl.arange(0, BK4)
+            m_k = offs_k < K4
+            m_w = mask_n[:, None] & m_k[None, :]
+            c = tl.load(q16 + offs_n[:, None] * K4 + offs_k[None, :], mask=m_w, other=0).to(tl.int32)
+            # group_size 16 = 4 words per fp8 group scale
+            s_u8 = tl.load(s_ptr + offs_n[:, None] * G + (offs_k // 4)[None, :], mask=m_w, other=0)
             s = s_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32)
-            vl = tl.load(cb_ptr + low) * s
-            vh = tl.load(cb_ptr + high) * s
-            if SAT:
-                ql = _sat_s8(vl)
-                qh = _sat_s8(vh)
-            else:
-                ql = tl.clamp(libdevice.rint(vl), -127.0, 127.0).to(tl.int32)
-                qh = tl.clamp(libdevice.rint(vh), -127.0, 127.0).to(tl.int32)
-            offs_ke = k0 + 2 * tl.arange(0, BLOCK_K // 2)
-            m_x = offs_ke[None, :] < K
-            xe = tl.load(xq_ptr + offs_m[:, None] * K + offs_ke[None, :], mask=m_x, other=0).to(tl.int32)
-            xo = tl.load(xq_ptr + offs_m[:, None] * K + (offs_ke + 1)[None, :], mask=m_x, other=0).to(tl.int32)
-            acc_t += ql[None, :, :] * xe[:, None, :] + qh[None, :, :] * xo[:, None, :]
+            w = _grid_s8(cb_ptr, c & 0xF, s, SAT) & 0xFF
+            w = w | ((_grid_s8(cb_ptr, (c >> 4) & 0xF, s, SAT) & 0xFF) << 8)
+            w = w | ((_grid_s8(cb_ptr, (c >> 8) & 0xF, s, SAT) & 0xFF) << 16)
+            w = w | (_grid_s8(cb_ptr, (c >> 12) & 0xF, s, SAT) << 24)
+            x = tl.load(x32 + offs_m[:, None] * K4 + offs_k[None, :], mask=m_k[None, :], other=0)
+            acc_t = _dp4a(w[None, :, :], x[:, None, :], acc_t)
         acc = tl.sum(acc_t, axis=2)  # [MP, BN]
         ws = tl.load(ws_ptr + offs_n, mask=mask_n, other=0.0)
         xs = tl.load(xs_ptr + offs_m)
@@ -312,7 +333,7 @@ def _unpack_impl(qdata: torch.Tensor, srel_u8: torch.Tensor, cb_u8: torch.Tensor
     n, kh = qdata.shape
     k = kh * 2
     if group_size != 16:
-        return unpack_w4a8_eager(qdata, srel_u8.view(torch.float8_e4m3fn), cb_u8.view(torch.float32), group_size)
+        return unpack_w4a8_eager(qdata, srel_u8, cb_u8.view(torch.float32), group_size)
     out = torch.empty(n, k, dtype=torch.int8, device=qdata.device)
     kernel, _, _ = _get_kernels()
     block_n, block_kh = 32, 128
@@ -322,10 +343,42 @@ def _unpack_impl(qdata: torch.Tensor, srel_u8: torch.Tensor, cb_u8: torch.Tensor
     return out
 
 
+def _probe_weight(device):
+    """A small W4A8 weight [16, 64] that uses every code: (codes, scale bytes, codebook bytes)."""
+    qdata = (torch.arange(16 * 32, device=device) * 37 % 256).to(torch.uint8).view(torch.int8).view(16, 32)
+    srel = torch.linspace(20, 120, 64, device=device).view(16, 4).to(torch.float8_e4m3fn).view(torch.uint8)
+    codebook = torch.tensor(FIXED_CODEBOOK, dtype=torch.float32, device=device).view(torch.uint8)
+    return qdata, srel, codebook
+
+
+def _probe_unpack(device) -> bool:
+    weight = _probe_weight(device)
+    return torch.equal(_unpack_impl(*weight, 16), unpack_w4a8_eager(*weight[:2], weight[2].view(torch.float32), 16))
+
+
+def _probe_gemv(device) -> bool:
+    """The whole decode path: rotate + activation quant, then the packed GEMV."""
+    qdata, srel, codebook = _probe_weight(device)
+    grid = unpack_w4a8_eager(qdata, srel, codebook.view(torch.float32), 16).float()
+    x = torch.linspace(-3, 5, 2 * 64, device=device).sin().view(2, 64)
+    xq, xs = _w4a8_act_quant_op(x, 127)
+    fused_xq, _ = _rot_act_quant_op(x, 64, 127)
+    want_xq, want_xs = quantize_int8_rows(x)
+    want_fused, _ = quantize_int8_rows(rotate(x, 64))
+    out = _w4a8_gemv_prepared_op(xq, xs, qdata, srel, codebook, torch.ones(16, device=device).view(torch.uint8), None, 2, "float32")
+    want = (xq.float() @ grid.t()) * xs[:, None]
+    return (
+        torch.equal(xq, want_xq)
+        and torch.allclose(xs, want_xs)
+        and (fused_xq.int() - want_fused.int()).abs().max() <= 1
+        and torch.allclose(out, want)
+    )
+
+
 @torch.library.custom_op("ostris::convrot_w4a8_unpack", mutates_args=())
 def _w4a8_unpack_op(qdata: torch.Tensor, srel_u8: torch.Tensor, cb_u8: torch.Tensor, group_size: int) -> torch.Tensor:
-    if not (_triton_available() and qdata.is_cuda):
-        return unpack_w4a8_eager(qdata, srel_u8.view(torch.float8_e4m3fn), cb_u8.view(torch.float32), group_size)
+    if not kernel_usable("W4A8 unpack", qdata.device, _probe_unpack):
+        return unpack_w4a8_eager(qdata, srel_u8, cb_u8.view(torch.float32), group_size)
     return _unpack_impl(qdata, srel_u8, cb_u8, group_size)
 
 
@@ -336,11 +389,11 @@ def _w4a8_unpack_fake(qdata, srel_u8, cb_u8, group_size):
 
 # decode GEMV: M <= W4A8_GEMV_MAX_M rows. the activation rows are int8-quantized by
 # the shared convrot act-quant op (bit-identical to the GEMM path) and padded to MP.
-W4A8_GEMV_MAX_M = 8
+W4A8_GEMV_MAX_M = 16
 
 
 def _gemv_mp(m: int) -> int:
-    return 1 << max(0, (m - 1).bit_length())  # 1, 2, 4, 8
+    return 1 << max(0, (m - 1).bit_length())  # 1, 2, 4, 8, 16
 
 
 @torch.library.custom_op("ostris::convrot_w4a8_act_quant", mutates_args=())
@@ -485,21 +538,20 @@ def _w4a8_gemv_prepared_op(
     out = torch.empty(mp, n, device=xq.device, dtype=getattr(torch, out_dtype))
     ws = scales_u8.view(torch.float32)
     _, kernel, _ = _get_kernels()
-    # swept on RTX PRO 6000 (Blackwell) over the qwen3.8 shapes with HBM-resident weights:
-    # 8-row tiles (more programs in flight for the N<=12k projections); the K tile and
-    # warp count follow M to keep the [MP, BN, BK/2] accumulator in registers
+    # swept on RTX PRO 6000 (Blackwell) over the Muse Glimmer shapes with HBM-resident
+    # weights: the K tile follows M to keep the [MP, BN, BK/4] accumulator in registers
     if mp <= 2:
-        block_n, block_k, warps = 8, 512, 4
+        block_n, block_k = 4, 1024
     elif mp <= 4:
-        block_n, block_k, warps = 8, 256, 4
+        block_n, block_k = 4, 512
     else:
-        block_n, block_k, warps = 16, 256, 8
+        block_n, block_k = 8, 256
     kernel[(-(-n // block_n),)](
         xq, xs, qdata, srel_u8, cb_u8.view(torch.float32), ws,
         bias if bias is not None else ws, out,
         k, n,
         MP=mp, HAS_BIAS=bias is not None, BLOCK_N=block_n, BLOCK_K=block_k, SAT=W4A8_SAT,
-        num_warps=warps, num_stages=2,
+        num_warps=4, num_stages=2,
     )
     return out[:m]
 
@@ -590,13 +642,13 @@ class ConvRotW4A8Quantizer(ConvRotInt8Quantizer):
         if codebook is None:
             # symmetric uniform codes: value = code - 8
             codebook = torch.arange(-8, 8, dtype=torch.float32)
-        if srel.dtype != torch.float8_e4m3fn:
-            srel = srel.view(torch.float8_e4m3fn) if srel.dtype == torch.uint8 else srel.to(torch.float8_e4m3fn)
+        if srel.dtype != torch.uint8:
+            srel = srel.to(torch.float8_e4m3fn).contiguous().view(torch.uint8)
         n, kh = qdata.shape
         if (n, kh * 2 // group_size) != tuple(srel.shape):
             raise ValueError(f"W4A8 scale shape {tuple(srel.shape)} does not match packed weight {tuple(qdata.shape)}")
         module.register_buffer("cw4_qdata", qdata.contiguous(), persistent=False)
-        module.register_buffer("cw4_srel", srel.contiguous().view(torch.uint8), persistent=False)
+        module.register_buffer("cw4_srel", srel.contiguous(), persistent=False)
         module.register_buffer(
             "cw4_scales", s_channel.detach().float().reshape(-1).contiguous().view(torch.uint8), persistent=False
         )
@@ -629,7 +681,8 @@ class ConvRotW4A8Quantizer(ConvRotInt8Quantizer):
         return module.cw4_codebook.view(torch.float32)
 
     def _srel(self, module) -> torch.Tensor:
-        return module.cw4_srel.view(torch.float8_e4m3fn)
+        # the byte view: not every backend has float8, _fp8_to_float reads both
+        return module.cw4_srel
 
     def _linear_ste(self, module, x2d: torch.Tensor, out_dtype: str) -> torch.Tensor:
         return _w4a8_linear_ste_op(
@@ -676,7 +729,7 @@ class ConvRotW4A8Quantizer(ConvRotInt8Quantizer):
             and x.is_cuda
             and module.cw4_group_size == 16
             and module.in_features % 16 == 0
-            and _triton_available()
+            and kernel_usable("W4A8 decode", x.device, _probe_gemv)
         )
 
     def prepare_act(self, module, x: torch.Tensor):
