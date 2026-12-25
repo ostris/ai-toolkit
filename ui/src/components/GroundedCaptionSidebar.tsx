@@ -1,11 +1,12 @@
 'use client';
 import { useMemo, useState } from 'react';
 import classNames from 'classnames';
-import { Trash2, X, SquareDashed } from 'lucide-react';
-import { boxColor, boxColorAlpha } from './BoundingBoxOverlay';
+import { Trash2, X, SquareDashed, Lasso } from 'lucide-react';
+import { boxColor, boxColorAlpha, DrawShape } from './BoundingBoxOverlay';
 import {
   GroundedCaption,
   captionWords,
+  isPolygon,
   parseGroundedCaption,
   remapMasks,
   serializeGroundedCaption,
@@ -31,9 +32,14 @@ interface Props {
   onWordSelection: (selection: [number, number] | null) => void;
   canDraw: boolean;
   isDrawing: boolean;
-  onToggleDrawing: () => void;
+  // what a drag on the image draws while isDrawing
+  drawShape: DrawShape;
+  // start drawing a box or a polygon; null stops
+  onDraw: (shape: DrawShape | null) => void;
   onSave: () => void;
   isDirty: boolean;
+  // remove the grounding and go back to the plain caption; no button without it
+  onReset?: () => void;
 }
 
 export default function GroundedCaptionSidebar({
@@ -45,9 +51,11 @@ export default function GroundedCaptionSidebar({
   onWordSelection,
   canDraw,
   isDrawing,
-  onToggleDrawing,
+  drawShape,
+  onDraw,
   onSave,
   isDirty,
+  onReset,
 }: Props) {
   const [showRaw, setShowRaw] = useState(false);
   const grounded = useMemo(() => parseGroundedCaption(caption), [caption]);
@@ -210,23 +218,39 @@ export default function GroundedCaptionSidebar({
         <div className="text-[10px] text-gray-500">
           {selection
             ? `Selected ${selection[0]}–${selection[1]}: ${selectionText}`
-            : 'Drag across words to select them (shift-click extends), then draw their box on the image.'}
+            : 'Drag across words to select them (shift-click extends), then draw their box or polygon on the image.'}
         </div>
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={onToggleDrawing}
-            disabled={!canDraw || (!selection && !isDrawing)}
-            title={canDraw ? 'Draw a box on the image for the selected words' : 'Boxes can only be drawn on images'}
-            className={classNames('flex items-center gap-1.5 px-3 py-1.5 rounded-md border text-xs transition-colors', {
-              'bg-blue-600 border-blue-500 text-white': isDrawing,
-              'border-gray-600 text-gray-300 hover:bg-gray-800': !isDrawing && canDraw && selection,
-              'border-gray-800 text-gray-600 cursor-default': !isDrawing && (!canDraw || !selection),
-            })}
-          >
-            <SquareDashed className="w-3.5 h-3.5" />
-            {isDrawing ? 'Drawing… click to cancel' : 'Draw box for selection'}
-          </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {(['box', 'polygon'] as DrawShape[]).map(shape => {
+            const active = isDrawing && drawShape === shape;
+            const Icon = shape === 'box' ? SquareDashed : Lasso;
+            return (
+              <button
+                key={shape}
+                type="button"
+                onClick={() => onDraw(active ? null : shape)}
+                disabled={!canDraw || (!selection && !active)}
+                title={
+                  !canDraw
+                    ? 'Shapes can only be drawn on images'
+                    : shape === 'box'
+                      ? 'Drag a box on the image for the selected words'
+                      : 'Draw an outline by hand on the image for the selected words'
+                }
+                className={classNames(
+                  'flex items-center gap-1.5 px-3 py-1.5 rounded-md border text-xs transition-colors',
+                  {
+                    'bg-blue-600 border-blue-500 text-white': active,
+                    'border-gray-600 text-gray-300 hover:bg-gray-800': !active && canDraw && selection,
+                    'border-gray-800 text-gray-600 cursor-default': !active && (!canDraw || !selection),
+                  },
+                )}
+              >
+                <Icon className="w-3.5 h-3.5" />
+                {active ? 'Drawing… click to cancel' : shape === 'box' ? 'Draw box' : 'Draw polygon'}
+              </button>
+            );
+          })}
           {selection && (
             <button
               type="button"
@@ -240,7 +264,19 @@ export default function GroundedCaptionSidebar({
       </div>
 
       <div className="flex flex-col gap-2 rounded-lg border border-gray-800 bg-gray-900/40 p-2.5">
-        <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-400">Masks ({masks.length})</div>
+        <div className="flex items-center justify-between gap-2">
+          <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-400">Masks ({masks.length})</div>
+          {onReset && (
+            <button
+              type="button"
+              onClick={onReset}
+              title="Delete this caption's boxes file and go back to the plain caption"
+              className="flex items-center gap-1 text-[11px] text-gray-500 hover:text-rose-400 transition-colors"
+            >
+              <Trash2 className="w-3 h-3" /> Reset grounding
+            </button>
+          )}
+        </div>
         {masks.length === 0 && <div className="text-[11px] text-gray-500">No words are boxed yet.</div>}
         {masks.map((mask, i) => {
           const active = selectedMask === i;
@@ -269,7 +305,7 @@ export default function GroundedCaptionSidebar({
                       'bg-gray-800 text-gray-400 hover:text-gray-200': !active,
                     },
                   )}
-                  title="Select these words and their box"
+                  title="Select these words and their first shape"
                 >
                   <span
                     className="w-2.5 h-2.5 rounded-sm border border-black/30"
@@ -289,7 +325,7 @@ export default function GroundedCaptionSidebar({
                   type="button"
                   onClick={() => removeMask(i)}
                   className="text-gray-500 hover:text-rose-400 transition-colors shrink-0"
-                  title="Delete these words' boxes"
+                  title="Delete these words' shapes"
                 >
                   <Trash2 className="w-4 h-4" />
                 </button>
@@ -306,25 +342,32 @@ export default function GroundedCaptionSidebar({
                       'border-transparent': selectedBoxIndex !== flat,
                     })}
                   >
-                    <div className="grid grid-cols-4 gap-1 flex-1">
-                      {['x1', 'y1', 'x2', 'y2'].map((label, c) => (
-                        <label key={c} className="flex flex-col">
-                          <span className="text-[9px] text-gray-500">{label}</span>
-                          <input
-                            type="number"
-                            min={0}
-                            max={1000}
-                            value={box[c]}
-                            onChange={e =>
-                              update(g => {
-                                g.masks[i].boxes[k][c] = clamp1000(parseInt(e.target.value, 10));
-                              })
-                            }
-                            className="bg-gray-800 border border-gray-700 rounded px-1 py-0.5 text-[11px] text-gray-100 outline-none focus:border-blue-500"
-                          />
-                        </label>
-                      ))}
-                    </div>
+                    {isPolygon(box) ? (
+                      <div className="flex-1 text-[11px] text-gray-300 py-1">
+                        Polygon, {box.length / 2} points
+                        <span className="text-gray-500"> · drag its points on the image</span>
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-4 gap-1 flex-1">
+                        {['x1', 'y1', 'x2', 'y2'].map((label, c) => (
+                          <label key={c} className="flex flex-col">
+                            <span className="text-[9px] text-gray-500">{label}</span>
+                            <input
+                              type="number"
+                              min={0}
+                              max={1000}
+                              value={box[c]}
+                              onChange={e =>
+                                update(g => {
+                                  g.masks[i].boxes[k][c] = clamp1000(parseInt(e.target.value, 10));
+                                })
+                              }
+                              className="bg-gray-800 border border-gray-700 rounded px-1 py-0.5 text-[11px] text-gray-100 outline-none focus:border-blue-500"
+                            />
+                          </label>
+                        ))}
+                      </div>
+                    )}
                     <button
                       type="button"
                       onClick={e => {
@@ -332,7 +375,7 @@ export default function GroundedCaptionSidebar({
                         removeBox(i, k);
                       }}
                       className="text-gray-500 hover:text-rose-400 pb-1"
-                      title="Remove this box"
+                      title={isPolygon(box) ? 'Remove this polygon' : 'Remove this box'}
                     >
                       <X className="w-3.5 h-3.5" />
                     </button>
@@ -341,16 +384,21 @@ export default function GroundedCaptionSidebar({
               })}
 
               {canDraw && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    onWordSelection([mask.first, mask.last]);
-                    if (!isDrawing) onToggleDrawing();
-                  }}
-                  className="self-start text-[10px] text-blue-400 hover:text-blue-300"
-                >
-                  + draw another box
-                </button>
+                <div className="flex gap-3">
+                  {(['box', 'polygon'] as DrawShape[]).map(shape => (
+                    <button
+                      key={shape}
+                      type="button"
+                      onClick={() => {
+                        onWordSelection([mask.first, mask.last]);
+                        onDraw(shape);
+                      }}
+                      className="text-[10px] text-blue-400 hover:text-blue-300"
+                    >
+                      + draw another {shape}
+                    </button>
+                  ))}
+                </div>
               )}
             </div>
           );

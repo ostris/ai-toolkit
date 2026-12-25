@@ -34,6 +34,7 @@ ARCH_LATENT_FORMAT = {
     "flux2_klein_4b": "Flux2",
     "flux2_klein_9b": "Flux2",
     "ideogram4": "Flux2",
+    "ideogram4.6": "Flux2",
     "mageflow": "Wan21",
     "mageflow_edit": "Wan21",
     "wan21": "Wan21",

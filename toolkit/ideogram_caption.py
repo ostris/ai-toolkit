@@ -311,6 +311,9 @@ def digest_caption_string(text):
         data = json.loads(t, object_pairs_hook=OrderedDict)
     except Exception:
         return text
+    if isinstance(data, dict) and isinstance(data.get("instruction_caption"), dict):
+        # Ideogram 4.6 image-to-image instruction caption: compact it as written
+        return to_model_string(data)
     if not (
         isinstance(data, dict)
         and isinstance(data.get("compositional_deconstruction"), dict)

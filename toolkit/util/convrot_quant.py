@@ -94,9 +94,13 @@ def _cached(cache, key, build):
     return cache[key]
 
 
-def regular_hadamard(rot_size: int, device, dtype=torch.bfloat16) -> torch.Tensor:
-    """The ConvRot rotation: Kronecker powers of the 4x4 regular Hadamard matrix,
-    orthonormal. Symmetric and orthogonal, so it is its own inverse."""
+# opaque custom op so torch.compile never traces _hadamard_cache misses
+# (mutating a global dict during block 0 forward emits a dict-miss guard that
+# forces a different compiled graph on gradient-checkpoint recompute)
+@torch.library.custom_op("ostris::regular_hadamard", mutates_args=())
+def _regular_hadamard_op(
+    rot_size: int, device: torch.device, dtype: torch.dtype
+) -> torch.Tensor:
     key = (rot_size, str(device), dtype)
 
     def build():
@@ -120,6 +124,19 @@ def regular_hadamard(rot_size: int, device, dtype=torch.bfloat16) -> torch.Tenso
         return (h / rot_size**0.5).to(device=device, dtype=dtype)
 
     return _cached(_hadamard_cache, key, build)
+
+
+@_regular_hadamard_op.register_fake
+def _regular_hadamard_fake(rot_size: int, device: torch.device, dtype: torch.dtype):
+    return torch.empty((rot_size, rot_size), device=device, dtype=dtype)
+
+
+def regular_hadamard(rot_size: int, device, dtype=torch.bfloat16) -> torch.Tensor:
+    """The ConvRot rotation: Kronecker powers of the 4x4 regular Hadamard matrix,
+    orthonormal. Symmetric and orthogonal, so it is its own inverse."""
+    if not isinstance(device, torch.device):
+        device = torch.device(device)
+    return _regular_hadamard_op(rot_size, device, dtype)
 
 
 def largest_pow4_divisor(d: int) -> int:
@@ -219,6 +236,7 @@ def quantize_nvfp4(
 _e4m3_triton_ok_cache = {}
 
 
+@torch._dynamo.assume_constant_result
 def _e4m3_triton_ok(device) -> bool:
     """Whether triton can compile kernels that touch fp8e4nv (e4m3) on this
     device — sm_89+ (Ada and newer). Older architectures raise a
@@ -273,6 +291,7 @@ def dequantize_nvfp4(
 _triton_ok = None
 
 
+@torch._dynamo.assume_constant_result
 def _triton_available() -> bool:
     global _triton_ok
     if _triton_ok is None:
@@ -290,6 +309,32 @@ def _triton_available() -> bool:
                 "and training are unaffected."
             )
     return _triton_ok
+
+
+_kernel_ok = {}
+
+
+@torch._dynamo.assume_constant_result
+def kernel_usable(name: str, device, probe) -> bool:
+    """Whether a fused kernel works on this device, decided once per device by running it:
+    probe(device) returns True when the kernel's output matches the plain torch math. A
+    "cuda" tensor can be on a GPU the kernel does not compile or run on (AMD through ROCm,
+    an old card, a triton build without support for a new one)."""
+    device = torch.device(device)
+    if device.type != "cuda" or not _triton_available():
+        return False
+    key = (name, device.index)
+    if key not in _kernel_ok:
+        reason = "its output is wrong"
+        try:
+            with torch.no_grad():
+                ok = bool(probe(device))
+        except Exception as e:
+            ok, reason = False, f"{type(e).__name__}: {str(e).splitlines()[0][:200] if str(e) else ''}"
+        _kernel_ok[key] = ok
+        if not ok:
+            print_acc(f"The fused {name} kernel is not usable on {device} ({reason}). Using plain torch ops instead: slower, equivalent output.")
+    return _kernel_ok[key]
 
 
 def _import_triton():
@@ -571,6 +616,7 @@ def _fp4_dequant_fake(packed, scales_u8, pts_u8, out_dtype):
 _warned_no_fp4 = False
 
 
+@torch._dynamo.assume_constant_result
 def _fp4_gemm_supported(device) -> bool:
     global _warned_no_fp4
     device = torch.device(device)
@@ -1066,6 +1112,7 @@ def _int8_epilogue(
 _int8_mm_ok = None
 
 
+@torch._dynamo.assume_constant_result
 def _int8_gemm_supported(device) -> bool:
     global _int8_mm_ok
     device = torch.device(device)
@@ -1131,6 +1178,7 @@ _warned_no_int8 = False
 _int8pack_mm_ok = None
 
 
+@torch._dynamo.assume_constant_result
 def _mps_int8pack_device_ok(device) -> bool:
     """Whether torch._weight_int8pack_mm has a working kernel on this device."""
     global _int8pack_mm_ok
@@ -1446,10 +1494,46 @@ class ConvRotInt8Quantizer(OstrisQuantizer):
         if this backend's storage isn't supported by it."""
         return module.cr8_qdata, None, 8
 
+    def gemv_ok(self, module, x: torch.Tensor) -> bool:
+        """Whether the prepared int8 decode GEMV handles this (module, input): plain
+        int8 storage (not the packed intN subclasses), m <= 8, inference."""
+        if x.requires_grad or not x.is_cuda or x.numel() // module.in_features > INT8_GEMV_MAX_M:
+            return False
+        args = self._gemv_args(module)
+        if args is None or args[1] is not None or args[2] != 8:
+            return False
+        q = args[0]
+        return (
+            q.dtype == torch.int8
+            and q.is_contiguous()
+            and module.in_features % 4 == 0
+            and kernel_usable("int8 decode", x.device, _probe_int8_gemv)
+        )
+
+    def prepare_act(self, module, x: torch.Tensor):
+        """Rotate + int8-quantize the activation rows once ([MP, K] int8, [MP] fp32);
+        shareable by every linear that takes the same input with the same rotation."""
+        from toolkit.util.convrot_w4a8_quant import rotate_act_quant
+
+        return rotate_act_quant(x, self._rot(module), module.in_features, self.act_qmax)
+
+    def gemv_prepared(self, module, xq: torch.Tensor, xs: torch.Tensor, shape, dtype: torch.dtype) -> torch.Tensor:
+        m = 1
+        for d in shape[:-1]:
+            m *= d
+        out = _int8_gemv_prepared_op(
+            xq, xs, self._gemv_args(module)[0], self._scales_u8(module), module.bias, m, str(dtype).split(".")[-1]
+        )
+        return out.reshape(*shape[:-1], module.out_features)
+
     def forward(self, module, x: torch.Tensor) -> torch.Tensor:
         rot = self._rot(module)
         in_f, out_f = module.in_features, module.out_features
         m = x.numel() // in_f
+
+        if self.gemv_ok(module, x):
+            xq, xs = self.prepare_act(module, x)
+            return self.gemv_prepared(module, xq, xs, x.shape, x.dtype)
 
         if x.requires_grad:
             # training: gated on requires_grad alone so both gradient-checkpoint
@@ -2136,6 +2220,134 @@ def _int_gemv_fake(
     return torch.empty(
         x2d.shape[0], out_features, device=x2d.device, dtype=getattr(torch, out_dtype)
     )
+
+
+# ---------------- int8 decode GEMV on pre-quantized activations (m <= 8) ------
+#
+# For the plain int8 storage. The activation rows are rotated + int8-quantized
+# once by the shared act-quant op (one quant per group of linears fed the same
+# input), then each output tile is a dp4a dot (4 int8 MACs per instruction on
+# int32 words) of the weight rows against the quantized rows. No tensor cores:
+# at m <= 8 the [16, BN] dot tile of _int_gemv_op wastes the loads on layout
+# shuffles and ran at 0.2-1.3 TB/s on Qwen3.5-9B shapes vs 1.5-1.6 TB/s here
+# (RTX PRO 6000). int32 accumulation is exact under any order, so the output is
+# bit-identical to _int_gemv_op and the _int_mm path.
+
+INT8_GEMV_MAX_M = 8
+
+_int8_gemv_kernel = None
+
+
+def _get_int8_gemv_kernel():
+    global _int8_gemv_kernel
+    if _int8_gemv_kernel is not None:
+        return _int8_gemv_kernel
+    triton, tl, _ = _import_triton()
+
+    @triton.jit
+    def _dp4a(a, b, c):
+        return tl.inline_asm_elementwise(
+            "dp4a.s32.s32 $0, $1, $2, $3;", "=r,r,r,r", [a, b, c],
+            dtype=tl.int32, is_pure=True, pack=1,
+        )
+
+    @triton.jit
+    def int8_gemv_kernel(
+        xq_ptr, xs_ptr, w_ptr, ws_ptr, b_ptr, o_ptr,
+        K, N,
+        MP: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        EVEN_K: tl.constexpr,
+    ):
+        # xq [MP, K] int8 (rows >= m are zero), xs [MP] fp32, w [N, K] int8 contiguous
+        pid = tl.program_id(0)
+        offs_n = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < N
+        offs_m = tl.arange(0, MP)
+        K4 = K // 4
+        BK4: tl.constexpr = BLOCK_K // 4
+        w32 = w_ptr.to(tl.pointer_type(tl.int32))
+        x32 = xq_ptr.to(tl.pointer_type(tl.int32))
+        # one cross-lane reduction at the end instead of one per K tile
+        acc = tl.zeros((MP, BLOCK_N, BK4), tl.int32)
+        for k0 in range(0, K4, BK4):
+            offs_k = k0 + tl.arange(0, BK4)
+            if EVEN_K:
+                w = tl.load(w32 + offs_n[:, None] * K4 + offs_k[None, :], mask=mask_n[:, None], other=0)
+                x = tl.load(x32 + offs_m[:, None] * K4 + offs_k[None, :])
+            else:
+                mk = offs_k < K4
+                w = tl.load(
+                    w32 + offs_n[:, None] * K4 + offs_k[None, :], mask=mask_n[:, None] & mk[None, :], other=0
+                )
+                x = tl.load(x32 + offs_m[:, None] * K4 + offs_k[None, :], mask=mk[None, :], other=0)
+            acc = _dp4a(w[None, :, :], x[:, None, :], acc)
+        a = tl.sum(acc, axis=2)
+        ws = tl.load(ws_ptr + offs_n, mask=mask_n, other=0.0)
+        xs = tl.load(xs_ptr + offs_m)
+        out = a.to(tl.float32) * (xs[:, None] * ws[None, :])
+        if HAS_BIAS:
+            out += tl.load(b_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)[None, :]
+        tl.store(
+            o_ptr + offs_m[:, None] * N + offs_n[None, :],
+            out.to(o_ptr.dtype.element_ty),
+            mask=mask_n[None, :],
+        )
+
+    _int8_gemv_kernel = int8_gemv_kernel
+    return _int8_gemv_kernel
+
+
+@torch.library.custom_op("ostris::convrot_int8_gemv_prepared", mutates_args=())
+def _int8_gemv_prepared_op(
+    xq: torch.Tensor,
+    xs: torch.Tensor,
+    qdata: torch.Tensor,
+    scales_u8: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    m: int,
+    out_dtype: str,
+) -> torch.Tensor:
+    mp, k = xq.shape
+    n = qdata.shape[0]
+    # int8_gemv_kernel casts w_ptr to int32; keep alignment check inside the
+    # opaque custom op because q.data_ptr() breaks Dynamo tracing
+    if qdata.data_ptr() % 16 != 0:
+        qdata = qdata.clone()
+    out = torch.empty(mp, n, device=xq.device, dtype=getattr(torch, out_dtype))
+    ws = scales_u8.view(torch.float32)
+    # swept on RTX PRO 6000 over Qwen3.5 2B/4B/9B shapes (HBM-resident weights):
+    # 4-row tiles everywhere; within 1-4% of the per-shape best at every MP
+    if mp <= 2:
+        block_k, warps = 256, 8
+    elif mp <= 4:
+        block_k, warps = 1024, 4
+    else:
+        block_k, warps = 512, 2
+    block_n = 4
+    _get_int8_gemv_kernel()[(-(-n // block_n),)](
+        xq, xs, qdata, ws, bias if bias is not None else ws, out,
+        k, n,
+        MP=mp, HAS_BIAS=bias is not None, BLOCK_N=block_n, BLOCK_K=block_k,
+        EVEN_K=(k // 4) % (block_k // 4) == 0,
+        num_warps=warps, num_stages=3,
+    )
+    return out[:m]
+
+
+def _probe_int8_gemv(device) -> bool:
+    x = torch.arange(-64, 64, device=device).to(torch.int8).view(2, 64)
+    w = (torch.arange(16 * 64, device=device) * 37 % 255 - 127).to(torch.int8).view(16, 64)
+    one = torch.ones(16, device=device)
+    out = _int8_gemv_prepared_op(x, one[:2], w, one.view(torch.uint8), None, 2, "float32")
+    return torch.equal(out, x.float() @ w.float().t())
+
+
+@_int8_gemv_prepared_op.register_fake
+def _int8_gemv_prepared_fake(xq, xs, qdata, scales_u8, bias, m, out_dtype):
+    return torch.empty(m, qdata.shape[0], device=xq.device, dtype=getattr(torch, out_dtype))
 
 
 # training-path linear for the grouped widths: same STE scheme as

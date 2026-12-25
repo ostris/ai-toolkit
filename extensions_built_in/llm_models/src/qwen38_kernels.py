@@ -5,7 +5,27 @@ falls back to the eager formulation under autograd or off the GPU."""
 
 import torch
 
+from toolkit.util.convrot_quant import kernel_usable
+
 _kernels = None
+
+
+def _probe(device) -> bool:
+    """rmsnorm, add + rmsnorm and swiglu against the eager math."""
+    x = torch.linspace(-2, 3, 2 * 64, device=device).view(2, 64)
+    w = torch.linspace(0, 1, 64, device=device)
+    want = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6) * (1 + w)
+    hn, y = _add_rmsnorm_op(x * 0.25, x * 0.75, w, 1e-6, True)
+    return (
+        torch.allclose(_rmsnorm_op(x, w, 1e-6, True), want, atol=1e-5)
+        and torch.allclose(hn, x)
+        and torch.allclose(y, want, atol=1e-5)
+        and torch.allclose(_swiglu_op(x, x), torch.nn.functional.silu(x) * x, atol=1e-5)
+    )
+
+
+def fused_ok(x: torch.Tensor) -> bool:
+    return x.is_cuda and not torch.is_grad_enabled() and kernel_usable("norm / SwiGLU", x.device, _probe)
 
 
 def _get():
@@ -115,19 +135,24 @@ def _get():
             return tl.load(x_ptr + (b * M + (i - (KS - 1))) * C + offs_c, mask=mask, other=0.0).to(tl.float32)
 
     @triton.jit
-    def conv_step_kernel(state_ptr, x_ptr, w_ptr, o_ptr, C, M: tl.constexpr, KS: tl.constexpr, WRITE_STATE: tl.constexpr, BLOCK_C: tl.constexpr):
-        # depthwise causal conv (KS taps) over [state | M new inputs] + silu, x and out token
-        # major [B, M, C] (as the projection produced them), state [B, C, KS-1].
+    def conv_step_kernel(state_ptr, x_ptr, w_ptr, o_ptr, C, S1, S2, B, M: tl.constexpr, KS: tl.constexpr, WRITE_STATE: tl.constexpr, BLOCK_C: tl.constexpr):
+        # depthwise causal conv (KS taps) over [state | M new inputs] + silu, x token major
+        # [B, M, C] (as the projection produced them), state [B, C, KS-1]. The output is
+        # three back-to-back contiguous [B, M, width] sections split at channels S1, S2 (the
+        # q / k / v of the DeltaNet), so the consumers get contiguous views at any M.
         # Optionally slides the state window forward by M.
         b = tl.program_id(0)
         offs_c = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
         mask = offs_c < C
+        start = tl.where(offs_c < S1, 0, tl.where(offs_c < S2, S1, S2))
+        width = tl.where(offs_c < S1, S1, tl.where(offs_c < S2, S2 - S1, C - S2))
+        o_base = B * M * start + (offs_c - start)
         for m in tl.static_range(M):
             acc = tl.zeros((BLOCK_C,), tl.float32)
             for j in tl.static_range(KS):
                 w = tl.load(w_ptr + offs_c * KS + j, mask=mask, other=0.0).to(tl.float32)
                 acc += w * _conv_in(state_ptr, x_ptr, b, offs_c, mask, C, m + j, M, KS)
-            tl.store(o_ptr + (b * M + m) * C + offs_c, (acc * tl.sigmoid(acc)).to(o_ptr.dtype.element_ty), mask=mask)
+            tl.store(o_ptr + o_base + (b * M + m) * width, (acc * tl.sigmoid(acc)).to(o_ptr.dtype.element_ty), mask=mask)
         if WRITE_STATE:
             for j in tl.static_range(KS - 1):
                 v = _conv_in(state_ptr, x_ptr, b, offs_c, mask, C, M + j, M, KS)
@@ -158,7 +183,7 @@ def _rmsnorm_fake(x, weight, eps, add_one):
 
 def rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float, add_one: bool = True) -> torch.Tensor:
     """Fused RMSNorm when no gradient is needed; eager fp32 math otherwise."""
-    if x.is_cuda and not torch.is_grad_enabled() and x.shape[-1] <= 16384:
+    if fused_ok(x) and x.shape[-1] <= 16384:
         return _rmsnorm_op(x, weight, eps, add_one)
     xf = x.float()
     w = weight.float()
@@ -226,7 +251,7 @@ def _add_rmsnorm_fake(h, x, weight, eps, add_one):
 
 def add_rmsnorm(h: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, eps: float, add_one: bool = True):
     """(h + x, rmsnorm(h + x)): fused on the no-grad GPU path."""
-    if h.is_cuda and not torch.is_grad_enabled() and h.shape[-1] <= 16384 and h.dtype == x.dtype:
+    if fused_ok(h) and h.shape[-1] <= 16384 and h.dtype == x.dtype:
         hn, y = _add_rmsnorm_op(h, x, weight, eps, add_one)
         return hn, y
     hn = h + x
@@ -250,25 +275,30 @@ def _swiglu_fake(g, u):
 
 
 def swiglu(g: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
-    if g.is_cuda and not torch.is_grad_enabled() and g.dtype == u.dtype:
+    if fused_ok(g) and g.dtype == u.dtype:
         return _swiglu_op(g, u)
     return torch.nn.functional.silu(g) * u
 
 
 @torch.library.custom_op("ostris::qwen38_conv_step", mutates_args={"state"})
-def _conv_step_op(state: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, write_state: bool) -> torch.Tensor:
+def _conv_step_op(state: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, write_state: bool, s1: int, s2: int) -> torch.Tensor:
     """Depthwise causal conv + silu of M new tokens x [B, M, C] against state [B, C, KS-1]
-    (conv weight [C, 1, KS]); returns [B, M, C]. write_state slides the window forward."""
+    (conv weight [C, 1, KS]). Returns a flat [B*M*C] buffer of three contiguous [B, M, w]
+    sections split at channels s1, s2 (s1 = s2 = C: plain [B, M, C]). write_state slides
+    the window forward."""
     b, m, c = x.shape
     ks = weight.shape[-1]
     x2 = x.contiguous()
-    out = torch.empty_like(x2)
+    out = torch.empty(b * m * c, device=x.device, dtype=x.dtype)
     kernel = _get()[4]
     block_c = 1024
-    kernel[(b, -(-c // block_c))](state, x2, weight.reshape(c, ks).contiguous(), out, c, M=m, KS=ks, WRITE_STATE=write_state, BLOCK_C=block_c, num_warps=4)
+    kernel[(b, -(-c // block_c))](
+        state, x2, weight.reshape(c, ks).contiguous(), out, c, s1, s2, b,
+        M=m, KS=ks, WRITE_STATE=write_state, BLOCK_C=block_c, num_warps=4,
+    )
     return out
 
 
 @_conv_step_op.register_fake
-def _conv_step_fake(state, x, weight, write_state):
-    return torch.empty_like(x)
+def _conv_step_fake(state, x, weight, write_state, s1, s2):
+    return x.new_empty(x.numel())

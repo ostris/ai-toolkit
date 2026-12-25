@@ -187,6 +187,8 @@ export interface TrainConfig {
   loss_type: 'mse' | 'mae' | 'wavelet' | 'stepped';
   do_differential_guidance?: boolean;
   differential_guidance_scale?: number;
+  do_signal_correction_noise?: boolean;
+  signal_correction_noise_scale?: number;
   pool_datasets?: boolean;
   audio_loss_multiplier?: number;
   max_loss?: number | null;
@@ -349,7 +351,7 @@ export interface CaptionProcessConfig {
     layer_offloading?: boolean;
     layer_offloading_percent?: number;
     loras?: CaptionLora[];
-    // Qwen3.8 captioner
+    // Qwen3.8 / Muse Glimmer captioners
     mtp?: boolean;
     mtp_depth?: number;
     cuda_graph?: boolean;
@@ -357,7 +359,7 @@ export interface CaptionProcessConfig {
     video_fps?: number;
     system_prompt?: string;
     caption_grounding?: boolean;
-    grounding_caption_extension?: string | null;
+    use_existing_caption?: boolean;
   }
 }
 

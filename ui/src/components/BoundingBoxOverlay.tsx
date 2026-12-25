@@ -28,7 +28,11 @@ export interface OverlayBox {
   type: 'obj' | 'text';
   // color to draw with when it is not the box's own (boxes that share a color)
   colorIndex?: number;
+  // a polygon, flat [x1, y1, x2, y2, x3, y3, ...] in x, y order; x1..y2 above are then its bounds
+  points?: number[];
 }
+
+export type DrawShape = 'box' | 'polygon';
 
 // Same as OverlayBox but carries the element's index in the caption's element
 // array, so edits can be written back to the right element.
@@ -120,16 +124,73 @@ function normalizeBox(b: { x1: number; y1: number; x2: number; y2: number }): Bo
 
 type DragMode = 'move' | 'nw' | 'ne' | 'sw' | 'se';
 const MIN_SIZE = 8; // minimum normalized box span so boxes can't collapse
+const MAX_POLYGON_POINTS = 48;
+// how far (0-1000) a drawn outline may run from the polygon kept for it
+const POLYGON_TOLERANCE = 4;
+
+const clamp1000 = (v: number) => Math.max(0, Math.min(1000, v));
+
+// Flat polygon points as an SVG points attribute.
+function svgPoints(points: number[]): string {
+  const pairs: string[] = [];
+  for (let i = 0; i + 1 < points.length; i += 2) pairs.push(`${points[i]},${points[i + 1]}`);
+  return pairs.join(' ');
+}
+
+function pointsBounds(points: number[]): BoxCoords {
+  const xs = points.filter((_, i) => i % 2 === 0);
+  const ys = points.filter((_, i) => i % 2 === 1);
+  return { x1: Math.min(...xs), y1: Math.min(...ys), x2: Math.max(...xs), y2: Math.max(...ys) };
+}
+
+// A hand-drawn outline as a polygon of few points (Douglas-Peucker), loosened
+// until it has no more than MAX_POLYGON_POINTS.
+function simplifyOutline(path: [number, number][]): [number, number][] {
+  const reduce = (pts: [number, number][], tolerance: number): [number, number][] => {
+    if (pts.length < 3) return pts;
+    const [ax, ay] = pts[0];
+    const [bx, by] = pts[pts.length - 1];
+    const length = Math.hypot(bx - ax, by - ay);
+    let far = 0;
+    let at = 0;
+    for (let i = 1; i < pts.length - 1; i++) {
+      const [px, py] = pts[i];
+      const distance = length
+        ? Math.abs((bx - ax) * (ay - py) - (ax - px) * (by - ay)) / length
+        : Math.hypot(px - ax, py - ay);
+      if (distance > far) {
+        far = distance;
+        at = i;
+      }
+    }
+    if (far <= tolerance) return [pts[0], pts[pts.length - 1]];
+    return [...reduce(pts.slice(0, at + 1), tolerance).slice(0, -1), ...reduce(pts.slice(at), tolerance)];
+  };
+  let tolerance = POLYGON_TOLERANCE;
+  let out = reduce(path, tolerance);
+  while (out.length > MAX_POLYGON_POINTS) {
+    tolerance *= 1.5;
+    out = reduce(path, tolerance);
+  }
+  // the outline closes itself: an end drawn back onto the start is the same point
+  const [first, last] = [out[0], out[out.length - 1]];
+  if (out.length > 3 && Math.hypot(first[0] - last[0], first[1] - last[1]) <= tolerance * 2) out = out.slice(0, -1);
+  return out;
+}
 
 // Editable overlay: click to select, drag a box body to move, drag a corner
-// handle to resize, ✕ to delete. With `drawing` on, drag on empty space to
-// create a new box. All geometry commits fire on pointer-up. Place inside the
-// same `relative` image-wrapping container as BoundingBoxOverlay; coordinate
-// math uses this layer's own rect, so it's correct at any zoom.
+// handle to resize, ✕ to delete. A polygon moves by its body and reshapes by its
+// points (double-click a point to remove it). With `drawing` on, drag on empty
+// space to create a new box, or with drawShape 'polygon' to draw an outline by
+// hand. All geometry commits fire on pointer-up; a polygon comes with its points
+// as the last argument. Place inside the same `relative` image-wrapping container
+// as BoundingBoxOverlay; coordinate math uses this layer's own rect, so it's
+// correct at any zoom.
 export function BoundingBoxEditor({
   boxes,
   selectedIndex,
   drawing,
+  drawShape = 'box',
   onSelect,
   onChangeBox,
   onCreateBox,
@@ -137,13 +198,15 @@ export function BoundingBoxEditor({
   boxes: EditableBox[];
   selectedIndex: number | null;
   drawing: boolean;
+  drawShape?: DrawShape;
   onSelect: (elementIndex: number | null) => void;
-  onChangeBox: (elementIndex: number, box: BoxCoords) => void;
-  onCreateBox: (box: BoxCoords) => void;
+  onChangeBox: (elementIndex: number, box: BoxCoords, points?: number[]) => void;
+  onCreateBox: (box: BoxCoords, points?: number[]) => void;
 }) {
   const rootRef = useRef<HTMLDivElement>(null);
   const [draft, setDraft] = useState<{ index: number; box: OverlayBox } | null>(null);
   const [drawDraft, setDrawDraft] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
+  const [outlineDraft, setOutlineDraft] = useState<[number, number][] | null>(null);
 
   const toNorm = (clientX: number, clientY: number) => {
     const rect = rootRef.current!.getBoundingClientRect();
@@ -201,7 +264,85 @@ export function BoundingBoxEditor({
     window.addEventListener('pointerup', up);
   };
 
-  // Pointer-down on the empty root: draw a new box (drawing mode) or deselect.
+  // Drag a polygon by its body (vertex null) or one of its points.
+  const startPolygonDrag = (e: React.PointerEvent, box: EditableBox, vertex: number | null) => {
+    e.preventDefault();
+    e.stopPropagation();
+    onSelect(box.elementIndex);
+    const root = rootRef.current;
+    const start = box.points;
+    if (!root || !start) return;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const bounds = pointsBounds(start);
+    let current = start;
+
+    const move = (ev: PointerEvent) => {
+      const rect = root.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      let dx = ((ev.clientX - startX) / rect.width) * 1000;
+      let dy = ((ev.clientY - startY) / rect.height) * 1000;
+      if (vertex == null) {
+        // the whole polygon stays inside the image
+        dx = Math.max(-bounds.x1, Math.min(1000 - bounds.x2, dx));
+        dy = Math.max(-bounds.y1, Math.min(1000 - bounds.y2, dy));
+        current = start.map((v, i) => v + (i % 2 ? dy : dx));
+      } else {
+        current = start.map((v, i) =>
+          i === vertex * 2 ? clamp1000(v + dx) : i === vertex * 2 + 1 ? clamp1000(v + dy) : v,
+        );
+      }
+      setDraft({ index: box.elementIndex, box: { ...box, ...pointsBounds(current), points: current } });
+    };
+
+    const up = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      setDraft(null);
+      if (current === start) return;
+      const points = current.map(v => clamp1000(Math.round(v)));
+      onChangeBox(box.elementIndex, pointsBounds(points), points);
+    };
+
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+  };
+
+  const removeVertex = (box: EditableBox, vertex: number) => {
+    // a polygon keeps three points
+    if (!box.points || box.points.length <= 6) return;
+    const points = box.points.filter((_, i) => i !== vertex * 2 && i !== vertex * 2 + 1);
+    onChangeBox(box.elementIndex, pointsBounds(points), points);
+  };
+
+  // Draw an outline by hand: every pointer move adds to it, release closes it.
+  const drawOutline = (e: React.PointerEvent) => {
+    const p0 = toNorm(e.clientX, e.clientY);
+    let path: [number, number][] = [[p0.x, p0.y]];
+    setOutlineDraft(path);
+
+    const move = (ev: PointerEvent) => {
+      const p = toNorm(ev.clientX, ev.clientY);
+      const last = path[path.length - 1];
+      if (Math.hypot(p.x - last[0], p.y - last[1]) < 2) return;
+      path = [...path, [p.x, p.y]];
+      setOutlineDraft(path);
+    };
+    const up = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      setOutlineDraft(null);
+      const points = simplifyOutline(path).flatMap(([x, y]) => [Math.round(x), Math.round(y)]);
+      const bounds = pointsBounds(points);
+      if (points.length >= 6 && bounds.x2 - bounds.x1 >= MIN_SIZE && bounds.y2 - bounds.y1 >= MIN_SIZE) {
+        onCreateBox(bounds, points);
+      }
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+  };
+
+  // Pointer-down on the empty root: draw a new box or outline (drawing mode) or deselect.
   const onRootPointerDown = (e: React.PointerEvent) => {
     if (!drawing) {
       onSelect(null);
@@ -210,6 +351,10 @@ export function BoundingBoxEditor({
     e.preventDefault();
     e.stopPropagation();
     if (!rootRef.current) return;
+    if (drawShape === 'polygon') {
+      drawOutline(e);
+      return;
+    }
     const p0 = toNorm(e.clientX, e.clientY);
     let cur = { x1: p0.x, y1: p0.y, x2: p0.x, y2: p0.y };
     setDrawDraft(cur);
@@ -243,11 +388,83 @@ export function BoundingBoxEditor({
       onPointerDown={onRootPointerDown}
       className={classNames('absolute inset-0', drawing ? 'cursor-crosshair' : '')}
     >
+      {/* polygons: one svg under the boxes, in the same 0-1000 space */}
+      <svg
+        className="absolute inset-0 w-full h-full pointer-events-none"
+        viewBox="0 0 1000 1000"
+        preserveAspectRatio="none"
+      >
+        {boxes.map(box => {
+          const pos = draft && draft.index === box.elementIndex ? draft.box : box;
+          if (!pos.points) return null;
+          const colorIndex = box.colorIndex ?? box.elementIndex;
+          const showSelected = selectedIndex === box.elementIndex && !drawing;
+          return (
+            <polygon
+              key={box.elementIndex}
+              points={svgPoints(pos.points)}
+              fill={boxColorAlpha(colorIndex, showSelected ? 0.25 : 0.12)}
+              stroke={showSelected ? '#ffffff' : boxColor(colorIndex)}
+              strokeWidth={2}
+              strokeLinejoin="round"
+              vectorEffect="non-scaling-stroke"
+              onPointerDown={drawing ? undefined : e => startPolygonDrag(e, { ...box, points: pos.points }, null)}
+              style={{ pointerEvents: drawing ? 'none' : 'auto', cursor: 'move', touchAction: 'none' }}
+            />
+          );
+        })}
+        {outlineDraft && (
+          <polygon
+            points={svgPoints(outlineDraft.flat())}
+            fill="rgba(255, 255, 255, 0.1)"
+            stroke="#ffffff"
+            strokeWidth={2}
+            strokeDasharray="6 4"
+            strokeLinejoin="round"
+            vectorEffect="non-scaling-stroke"
+          />
+        )}
+      </svg>
       {boxes.map(box => {
         const pos = draft && draft.index === box.elementIndex ? draft.box : box;
         const selected = selectedIndex === box.elementIndex;
         const showSelected = selected && !drawing;
         const color = boxColor(box.colorIndex ?? box.elementIndex);
+        if (pos.points) {
+          const points = pos.points;
+          return (
+            <div key={box.elementIndex} className="absolute inset-0 pointer-events-none">
+              {box.label && (
+                <span
+                  title={box.label}
+                  className="absolute px-1 py-0.5 text-[9px] leading-tight font-medium whitespace-pre-line break-words line-clamp-2 text-gray-900"
+                  style={{
+                    left: `${pos.x1 / 10}%`,
+                    top: `${pos.y1 / 10}%`,
+                    maxWidth: `${(pos.x2 - pos.x1) / 10}%`,
+                    backgroundColor: color,
+                  }}
+                >
+                  {box.label}
+                </span>
+              )}
+              {showSelected &&
+                points.map(
+                  (_, i) =>
+                    i % 2 === 0 && (
+                      <div
+                        key={i}
+                        title="Drag to move this point, double-click to remove it"
+                        onPointerDown={e => startPolygonDrag(e, { ...box, points }, i / 2)}
+                        onDoubleClick={() => removeVertex({ ...box, points }, i / 2)}
+                        className="absolute w-3 h-3 -translate-x-1/2 -translate-y-1/2 rounded-full border border-gray-900 bg-white touch-none cursor-grab pointer-events-auto"
+                        style={{ left: `${points[i] / 10}%`, top: `${points[i + 1] / 10}%` }}
+                      />
+                    ),
+                )}
+            </div>
+          );
+        }
         return (
           <div
             key={box.elementIndex}
@@ -311,8 +528,41 @@ export function BoundingBoxEditor({
 export default function BoundingBoxOverlay({ boxes }: { boxes: OverlayBox[] }) {
   return (
     <div className="absolute inset-0 pointer-events-none">
+      <svg className="absolute inset-0 w-full h-full" viewBox="0 0 1000 1000" preserveAspectRatio="none">
+        {boxes.map(
+          (b, i) =>
+            b.points && (
+              <polygon
+                key={i}
+                points={svgPoints(b.points)}
+                fill={boxColorAlpha(b.colorIndex ?? i, 0.12)}
+                stroke={boxColor(b.colorIndex ?? i)}
+                strokeWidth={2}
+                strokeLinejoin="round"
+                vectorEffect="non-scaling-stroke"
+              />
+            ),
+        )}
+      </svg>
       {boxes.map((b, i) => {
         const color = boxColor(b.colorIndex ?? i);
+        if (b.points) {
+          return b.label ? (
+            <span
+              key={i}
+              title={b.label}
+              className="absolute px-1 py-0.5 text-[9px] leading-tight font-medium whitespace-pre-line break-words line-clamp-3 text-gray-900"
+              style={{
+                left: `${b.x1 / 10}%`,
+                top: `${b.y1 / 10}%`,
+                maxWidth: `${(b.x2 - b.x1) / 10}%`,
+                backgroundColor: color,
+              }}
+            >
+              {b.label}
+            </span>
+          ) : null;
+        }
         return (
           <div
             key={i}

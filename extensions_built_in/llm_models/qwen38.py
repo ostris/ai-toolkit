@@ -26,6 +26,8 @@ model_kwargs:
   video_fps              fps the dataset extracted video frames at (dataset fps)
   max_new_tokens         sample generation budget (default 512)
   mtp_depth              MTP speculative draft depth for samples (default 3, 0 = off)
+  mtp_draft_vocab        draft tokens are picked from the first N token ids (default 98304,
+                         0 = full vocab); output is unchanged, only the acceptance rate can drop
   cuda_graph             CUDA-graph the decode step (default true)
   vision_bf16            run the vision tower with bf16 activations on its dequantized int8
                          weights (default true; int8 activations drift the image embeddings ~6%)
@@ -54,6 +56,9 @@ from .src.qwen38_model import Qwen38Generator, build_sequence_embeds
 BASE_REPO = "Qwen/Qwen3.8-27B"
 DEFAULT_CHECKPOINT = "Comfy-Org/Qwen3.8-27B/text_encoders/qwen3.8_27b_w4a8.safetensors"
 DEFAULT_INSTRUCTION = "Describe this in detail."
+# MTP drafts argmax over the first token ids only: 99.8% of English caption tokens lie
+# below this id (the vocab is 248k), and a draft outside it only costs acceptance
+DEFAULT_DRAFT_VOCAB = 98304
 
 KIND_IMAGE, KIND_VIDEO = 1, 2
 VIDEO_EXTS = (".mp4", ".avi", ".mov", ".webm", ".mkv", ".wmv", ".m4v", ".flv")
@@ -63,13 +68,17 @@ AUDIO_EXTS = (".mp3", ".wav", ".flac", ".aac", ".ogg", ".m4a")
 def _media_kind(path: str) -> int:
     ext = os.path.splitext(path)[1].lower()
     if ext in AUDIO_EXTS:
-        raise ValueError(f"qwen38 takes images and videos, not audio: {path}")
+        raise ValueError(f"Qwen3.5-family models take images and videos, not audio: {path}")
     return KIND_VIDEO if ext in VIDEO_EXTS else KIND_IMAGE
 
 
 class Qwen38LLM(BaseModel):
     arch = "qwen38"
     is_llm = True
+    # subclasses (other Qwen3.5-family checkpoints) override these
+    model_label = "Qwen3.8"
+    default_checkpoint = DEFAULT_CHECKPOINT
+    base_repo = BASE_REPO
     # the data loader accepts image and video files in one dataset
     is_multimodal_llm = True
     sample_rate = 16000
@@ -88,6 +97,7 @@ class Qwen38LLM(BaseModel):
         self.video_fps = float(kw.get("video_fps", 24))
         self.max_new_tokens = int(kw.get("max_new_tokens", 512))
         self.mtp_depth = int(kw.get("mtp_depth", 3))
+        self.mtp_draft_vocab = int(kw.get("mtp_draft_vocab", DEFAULT_DRAFT_VOCAB))
         self.cuda_graph = bool(kw.get("cuda_graph", True))
         self.vision_bf16 = bool(kw.get("vision_bf16", True))
         self.loss_chunk = int(kw.get("loss_chunk", 512))
@@ -103,31 +113,34 @@ class Qwen38LLM(BaseModel):
     # ------------------------------------------------------------------
     # loading
     # ------------------------------------------------------------------
-    def _config_source(self) -> str:
+    def _config_source(self, ckpt: Optional[str] = None) -> str:
+        """HF repo / dir holding config + processor. ckpt: the resolved single file, if any."""
         extras = self.model_config.extras_name_or_path
         if extras and extras != self.model_config.name_or_path and not extras.endswith(".safetensors"):
             return extras
-        return BASE_REPO
+        return self.base_repo
 
     def load_model(self):
         dtype = self.torch_dtype
         device = self.device_torch
-        name_or_path = self.model_config.name_or_path or DEFAULT_CHECKPOINT
-        cfg_src = self._config_source()
+        name_or_path = self.model_config.name_or_path or self.default_checkpoint
+        label = self.model_label
         want_quant = self.model_config.quantize
         qtype = self.model_config.qtype
         if self.model_config.layer_offloading and self.model_config.layer_offloading_transformer_percent > 0:
-            raise NotImplementedError("Layer offloading is not implemented for qwen38")
+            raise NotImplementedError(f"Layer offloading is not implemented for {self.arch}")
 
         from .src.qwen38_load import dequantize_vision_tower, load_qwen38
 
         if name_or_path.endswith(".safetensors"):
-            ckpt = resolve_component_file(name_or_path, folder="text_encoders", component="qwen3.8")
-            self.print_and_status_update(f"Loading Qwen3.8 from {os.path.basename(ckpt)}")
+            ckpt = resolve_component_file(name_or_path, folder="text_encoders", component=label)
+            self.print_and_status_update(f"Loading {label} from {os.path.basename(ckpt)}")
             source = ckpt
+            cfg_src = self._config_source(ckpt)
         else:
-            self.print_and_status_update(f"Loading Qwen3.8 from {name_or_path}")
+            self.print_and_status_update(f"Loading {label} from {name_or_path}")
             source = name_or_path
+            cfg_src = self._config_source()
             if os.path.isdir(name_or_path) or "/" in name_or_path:
                 cfg_src = name_or_path if self.model_config.extras_name_or_path in (None, "", name_or_path) else cfg_src
         config = AutoConfig.from_pretrained(cfg_src)
@@ -140,17 +153,27 @@ class Qwen38LLM(BaseModel):
         if self.vision_bf16 and prequantized:
             n = dequantize_vision_tower(model, dtype)
             print_acc(f"Vision tower: {n} int8 linears dequantized to {dtype} (model_kwargs.vision_bf16)")
+        if prequantized and model.mtp is not None:
+            from toolkit.util.ostris_quant import OstrisLinear
+            from toolkit.util.quantize import get_qtype, quantize
+
+            # bf16 draft linears in a quantized file (the W4A8 9B ships its MTP layer in bf16):
+            # read once per draft token, and drafts only steer acceptance, never the output
+            if any(isinstance(m, torch.nn.Linear) and not isinstance(m, OstrisLinear) for m in model.mtp.modules()):
+                quantize(model.mtp, weights=get_qtype("convrot8"))
+                print_acc("MTP draft head: bf16 linears quantized to convrot8")
         model.eval()
         model.requires_grad_(False)
         if want_quant:
             from toolkit.util.quantize import get_qtype, quantize
 
-            self.print_and_status_update(f"Quantizing Qwen3.8 ({qtype})")
-            quantize(model, weights=get_qtype(qtype))
+            self.print_and_status_update(f"Quantizing {label} ({qtype})")
+            # vision_bf16: the tower runs once per image, keep it in full precision
+            quantize(model, weights=get_qtype(qtype), exclude=["model.visual*"] if self.vision_bf16 else None)
             model.aitk_is_quantized = True
             flush()
         self.model = model
-        self.model.generator = Qwen38Generator(model, use_cuda_graph=self.cuda_graph)
+        self.model.generator = Qwen38Generator(model, use_cuda_graph=self.cuda_graph, draft_vocab=self.mtp_draft_vocab)
         self.processor = AutoProcessor.from_pretrained(cfg_src)
         self.tokenizer = self.processor.tokenizer
         self.text_encoder = None
@@ -173,7 +196,7 @@ class Qwen38LLM(BaseModel):
         text = self.processor.apply_chat_template(msgs, add_generation_prompt=True, tokenize=False, **self._template_kwargs())
         span = "<|vision_start|><|image_pad|><|vision_end|>"
         if span not in text or mark not in text:
-            raise RuntimeError("Unexpected Qwen3.8 chat template; cannot locate the media span")
+            raise RuntimeError(f"Unexpected {self.model_label} chat template; cannot locate the media span")
         before, rest = text.split(span, 1)
         mid, after = rest.split(mark, 1)
         enc = lambda t: self.tokenizer(t, add_special_tokens=False).input_ids
@@ -203,7 +226,20 @@ class Qwen38LLM(BaseModel):
         return 32
 
     def save_model(self, output_path, meta, save_dtype):
-        raise NotImplementedError("qwen38: only LoRA training is supported (no full-model save)")
+        """Single safetensors file in the HF / ComfyUI key layout, fully dequantized
+        (loads back through load_qwen38 and quantizes on load like the bf16 files)."""
+        from safetensors.torch import save_file
+
+        from toolkit.metadata import get_meta_for_safetensors
+
+        from .src.qwen38_load import full_state_dict
+
+        if not output_path.endswith(".safetensors"):
+            output_path += ".safetensors"
+        sd = full_state_dict(self.model, save_dtype)
+        save_file(sd, output_path, metadata=get_meta_for_safetensors(meta, name=self.arch))
+        del sd
+        flush()
 
     # LoRA keys are model-relative (model.language_model.layers.N....), the HF layout
     def convert_lora_weights_before_save(self, state_dict):
@@ -239,12 +275,12 @@ class Qwen38LLM(BaseModel):
     def encode_images(self, image_list: torch.Tensor, device=None, dtype=None):
         """[1, 3, H, W] image in [-1, 1] | [1, F, 3, H, W] frames."""
         if image_list.shape[0] != 1:
-            raise ValueError("qwen38 encodes one item at a time (batch_size 1)")
+            raise ValueError(f"{self.arch} encodes one item at a time (batch_size 1)")
         if self.model.device == torch.device("cpu"):
             self.model.to(self.device_torch)
         x = image_list[0]
         if x.ndim == 2:
-            raise ValueError("qwen38 does not take audio")
+            raise ValueError(f"{self.arch} does not take audio")
         if x.ndim == 3:
             return self._encode_image_item(x)
         if x.ndim == 4:
@@ -325,10 +361,10 @@ class Qwen38LLM(BaseModel):
         lat = batch.latents
         if not isinstance(lat, DTO) or lat.get("media_ids") is None:
             if batch.tensor is None:
-                raise ValueError("qwen38 got a batch with neither media tensors nor cached embeddings")
+                raise ValueError(f"{self.arch} got a batch with neither media tensors nor cached embeddings")
             lat = self.encode_images(batch.tensor)
         if lat.shape[0] != 1:
-            raise ValueError("qwen38 trains with batch_size 1")
+            raise ValueError(f"{self.arch} trains with batch_size 1")
         captions = batch.get_caption_list()
         media = lat.tensor[0].to(self.device_torch, self.torch_dtype)
         kind = int(lat.get("kind")[0])
@@ -336,7 +372,7 @@ class Qwen38LLM(BaseModel):
         ce = self._lm_loss(ids, types, start, media, kind, lat.get("grid_thw")[0].tolist())
         if self.debug:
             print_acc(
-                f"qwen38: seq {ids.shape[0]} target {ids.shape[0] - start} ce {ce.item():.4f} "
+                f"{self.arch}: seq {ids.shape[0]} target {ids.shape[0] - start} ce {ce.item():.4f} "
                 f"peak {torch.cuda.max_memory_allocated() / 1e9:.1f} GB"
             )
         self.additional_loss_logs = {"loss/ce": ce.detach().float().item()}
@@ -351,15 +387,33 @@ class Qwen38LLM(BaseModel):
     def _load_sample_media(self, path: str):
         kind = _media_kind(path)
         if kind == KIND_IMAGE:
-            from PIL import Image
-
-            return kind, {"type": "image", "image": "x"}, {"images": [Image.open(path).convert("RGB")]}
+            return kind, {"type": "image", "image": "x"}, {"images": [self._open_image(path)]}
         from transformers.video_utils import load_video
 
         frames = load_video(path, fps=self.video_fps)
         if isinstance(frames, tuple):
             frames = frames[0]
         return kind, {"type": "video", "video": "x"}, {"videos": [frames], "fps": self.video_fps}
+
+    def _open_image(self, path: str):
+        """The image, already at the size the processor would resize it to when it is
+        larger: the processor's own resize of a many-megapixel image takes most of a
+        second on one core. A JPEG is decoded at a reduced scale to begin with."""
+        from PIL import Image
+        from transformers.models.qwen2_vl.image_processing_qwen2_vl import smart_resize
+
+        img = Image.open(path)
+        ip = self.processor.image_processor
+        try:
+            height, width = smart_resize(
+                img.height, img.width, factor=ip.patch_size * ip.merge_size, min_pixels=self.min_pixels, max_pixels=self.max_pixels
+            )
+        except (ValueError, AttributeError):
+            return img.convert("RGB")
+        if img.width * img.height <= 2 * width * height:
+            return img.convert("RGB")
+        img.draft("RGB", (width, height))
+        return img.convert("RGB").resize((width, height), Image.BICUBIC)
 
     def prepare_caption_inputs(self, media_path: Optional[str], instruction: Optional[str] = None, use_system_prompt: bool = True) -> dict:
         """CPU half of caption(): media decode + processor. Safe in a worker thread."""
@@ -380,6 +434,20 @@ class Qwen38LLM(BaseModel):
     @torch.no_grad()
     def generate_from_inputs(self, prepared: dict, max_new_tokens: Optional[int] = None, mtp_depth: Optional[int] = None) -> List[int]:
         """GPU half of caption(): vision tower, prefill and decode. Returns token ids."""
+        model = self.model
+        embeds, ids, position_ids, delta = self._prompt_inputs(prepared)
+        t0 = time.perf_counter()
+        out_ids = model.generator.generate(
+            embeds, ids, position_ids, delta,
+            max_new_tokens=self.max_new_tokens if max_new_tokens is None else max_new_tokens,
+            eos_ids=self._eos_ids, mtp_depth=self.mtp_depth if mtp_depth is None else mtp_depth,
+        )
+        self.last_generation_stats = dict(model.generator.last_stats, seconds=time.perf_counter() - t0, prompt_tokens=int(ids.shape[1]))
+        return out_ids
+
+    def _prompt_inputs(self, prepared: dict):
+        """Vision tower and embeddings of prepared inputs: inputs_embeds [1, T, H],
+        input_ids [1, T], position_ids [3, 1, T] and the rope delta."""
         if self.model.device == torch.device("cpu"):
             self.model.to(self.device_torch)
         kind, inputs = prepared["kind"], prepared["inputs"]
@@ -396,14 +464,38 @@ class Qwen38LLM(BaseModel):
             media = model.get_image_features(inputs["pixel_values_videos"].to(self.device_torch), video_grid)
         embeds = build_sequence_embeds(model, ids, media, [self._placeholder[KIND_IMAGE], self._placeholder[KIND_VIDEO]])
         position_ids, delta = model.get_rope_index(ids, types, image_grid_thw=image_grid, video_grid_thw=video_grid)
-        t0 = time.perf_counter()
-        out_ids = model.generator.generate(
-            embeds, ids[None], position_ids, delta,
-            max_new_tokens=self.max_new_tokens if max_new_tokens is None else max_new_tokens,
+        return embeds, ids[None], position_ids, delta
+
+    @torch.no_grad()
+    def generate_stream(self, prepared_iter, batch_size: int, max_new_tokens: Optional[int] = None, mtp_depth: Optional[int] = None):
+        """generate_from_inputs for many prepared inputs, batch_size of them decoding
+        together (src/qwen38_batch.py). prepared_iter is read as rows come free. Yields
+        (prepared, token ids) as each one ends, in no fixed order; an input whose vision
+        pass fails is yielded with its exception instead."""
+        from .src.qwen38_batch import Qwen38BatchGenerator
+
+        gen = getattr(self, "_batch_generator", None)
+        if gen is None or gen.batch != batch_size:
+            gen = self._batch_generator = Qwen38BatchGenerator(self.model, batch_size, use_cuda_graph=self.cuda_graph, draft_vocab=self.mtp_draft_vocab)
+        failed = []
+
+        def feed():
+            for prepared in prepared_iter:
+                try:
+                    yield (prepared, *self._prompt_inputs(prepared))
+                except Exception as e:
+                    failed.append((prepared, e))
+
+        stream = gen.generate_stream(
+            feed(), max_new_tokens=self.max_new_tokens if max_new_tokens is None else max_new_tokens,
             eos_ids=self._eos_ids, mtp_depth=self.mtp_depth if mtp_depth is None else mtp_depth,
         )
-        self.last_generation_stats = dict(model.generator.last_stats, seconds=time.perf_counter() - t0, prompt_tokens=int(ids.shape[0]))
-        return out_ids
+        for result in stream:
+            while failed:
+                yield failed.pop(0)
+            yield result
+        while failed:
+            yield failed.pop(0)
 
     def decode_text(self, out_ids: List[int]) -> str:
         text = self.tokenizer.decode(out_ids, skip_special_tokens=True)

@@ -331,6 +331,42 @@ const docs: { [key: string]: ConfigDoc } = {
       </>
     ),
   },
+  'train.do_signal_correction_noise': {
+    title: 'Signal Correction Noise',
+    description: (
+      <>
+        Signal Correction Noise mixes a scaled, inverted copy of the target latent into the training noise before
+        adding it to the image. The goal is to force the model to produce a stronger, more decisive signal in its
+        predictions.
+        <br />
+        <br />
+        During normal training, the noisy input already contains part of the clean image, which lets the model lean on
+        that existing signal rather than pushing hard toward the target. By subtracting a portion of the latent from
+        the noise, the model has to work harder to recover the image and counter the inverted signal, resulting in
+        stronger signal output at inference.
+        <br />
+        <br />
+        The strength is automatically tapered by timestep so that it drops to zero at pure noise and never inverts the
+        noisy input itself. Signal Correction Noise Scale controls how strong the effect is (default 0.1). Higher
+        values push the model harder, but setting it too high can cause oversaturation or instability.
+      </>
+    ),
+  },
+  'train.gradient_checkpointing': {
+    title: 'Gradient Checkpointing',
+    description: (
+      <>
+        Enabled by default. Gradient Checkpointing dramatically reduces VRAM usage during training by discarding
+        intermediate activations during the forward pass and recomputing them during the backward pass instead of
+        keeping them all in GPU memory.
+        <br />
+        <br />
+        The tradeoff is extra compute on every step, which makes training slower. If you have plenty of spare VRAM,
+        turning this off can noticeably speed up training with identical results. If you run out of memory (OOM), leave
+        it enabled.
+      </>
+    ),
+  },
   'dataset.num_repeats': {
     title: 'Num Repeats',
     description: (
@@ -435,40 +471,62 @@ const docs: { [key: string]: ConfigDoc } = {
         range and a bounding box for each object or person the caption names.
         <br />
         <br />
-        The caption file is then JSON instead of plain text, so set Caption Extension to <code>json</code>:
+        The caption file stays the plain caption. The boxes go in a second file next to it, named after the caption
+        file: <code>img01.txt</code> gets <code>img01.boxes.txt</code>, <code>img01.caption</code> gets{' '}
+        <code>img01.boxes.caption</code>. It has one line per located part of the caption:
         <br />
         <br />
-        <code>
-          {'{"caption":"A blue bird flying over two people","masks":[[[1,2],[410,80,620,260]],[[5,6],[50,600,480,980],[520,610,940,990]]]}'}
-        </code>
+        <code>[1, 2], [410, 80, 620, 260]</code>
+        <br />
+        <code>[5, 6], [50, 600, 480, 980], [520, 610, 940, 990]</code>
         <br />
         <br />
-        Each mask starts with a word range <code>[first, last]</code>: positions of the caption&apos;s words, split on
-        spaces, counted from 0, both included (<code>[1,2]</code> is &quot;blue bird&quot;). The lists after it are
+        Each line starts with a word range <code>[first, last]</code>: positions of the caption&apos;s words, split on
+        spaces, counted from 0, both included (<code>[1, 2]</code> is &quot;blue bird&quot;). The lists after it are
         boxes <code>[x1, y1, x2, y2]</code> on a 0 to 1000 scale from the top left of the image. A range that names
         several things, like &quot;two people&quot;, has one box per thing. Scenery and anything that cannot be
-        located is left out.
+        located is left out. A list of six or more numbers is a polygon{' '}
+        <code>[x1, y1, x2, y2, x3, y3, ...]</code>: the captioner writes boxes only, polygons are drawn by hand in the
+        dataset viewer.
         <br />
         <br />
-        Images only: a video gets an empty <code>masks</code> list. The second pass roughly doubles the time per
-        image. Caption LoRAs and Thinking stay active during it; the system prompt is not used for it.
+        Images only: a video gets no boxes file. The second pass roughly doubles the time per image. Caption LoRAs and Thinking stay active during it; the system prompt is not used for it.
       </>
     ),
   },
-  'config.process[0].caption.grounding_caption_extension': {
-    title: 'Ground Existing Caption',
+  'config.process[0].caption.use_existing_caption': {
+    title: 'Use Existing Caption',
     description: (
       <>
-        Grounds a caption you already have instead of writing a new one. Pick the extension of the existing caption
-        files: for <code>/data/img01.webp</code> and <code>txt</code>, the text of <code>/data/img01.txt</code> is
-        used as the caption, the caption prompt is skipped, and only the grounding pass runs. The result is saved
-        with the Caption Extension chosen above, so use a different one there (for example read <code>txt</code>,
-        write <code>json</code>) to keep the original files.
+        Grounds the caption a file already has instead of writing a new one. For <code>/data/img01.webp</code> and
+        Caption Extension <code>txt</code>, the text of <code>/data/img01.txt</code> is used as the caption, the
+        caption prompt is skipped, and only the grounding pass runs. The caption file is left as it is and the boxes
+        are saved next to it as <code>/data/img01.boxes.txt</code>.
         <br />
         <br />
-        If the existing file is itself a grounded caption, its <code>caption</code> text is used and the boxes are
-        made again. A file with no existing caption, or an empty one, gets a new caption written as usual. With{' '}
-        <code>None</code> every caption is written by the model.
+        Without Recaption, an image that already has a boxes file is skipped, so a run only grounds the ones that are
+        not grounded yet. With Recaption, every image is grounded again from its existing caption. A file with no
+        caption, or an empty one, gets a new caption written and grounded as usual.
+      </>
+    ),
+  },
+  'config.process[0].caption.ground_again': {
+    title: 'Ground Again',
+    description: (
+      <>
+        Off: an image that already has a boxes file is skipped, so a run only grounds the ones that are not grounded
+        yet. On: every image with a caption is grounded again and its boxes file is replaced.
+        <br />
+        <br />
+        This captioner never writes captions. For <code>/data/img01.webp</code> and Caption Extension{' '}
+        <code>txt</code> it reads the caption in <code>/data/img01.txt</code> and writes{' '}
+        <code>/data/img01.boxes.txt</code> next to it. An image with no caption, or an empty one, is left out.
+        <br />
+        <br />
+        The model is Ostris Caption Grounding 2B, downloaded to the models folder on first use. It is shown the image
+        at up to 1024 x 1024 pixels and the caption with each word&apos;s position written before it (
+        <code>0:A 1:blue 2:bird</code>), and answers in numbers only. A custom path can be another Qwen3.5 or
+        Qwen3.8 27B model trained the same way; a stock model will not answer in the format this reads.
       </>
     ),
   },

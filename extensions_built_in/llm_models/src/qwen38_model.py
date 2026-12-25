@@ -119,7 +119,7 @@ class InterleavedMRope(nn.Module):
 class DecodeCtx:
     """Per-forward decode context: where the M new tokens live in the caches."""
 
-    pos_idx: torch.Tensor  # [M] int64 device: cache slots of the new tokens
+    pos_idx: torch.Tensor  # [M] int64 device: cache slots of the new tokens ([B, M]: each row its own)
     qpos: torch.Tensor  # [M] int64 device: absolute position of each query (for the causal mask)
     cos: torch.Tensor  # [B, M, R]
     sin: torch.Tensor
@@ -222,7 +222,9 @@ class GatedDeltaNet(nn.Module):
         if w is None or w.device != x.device or w.dtype != x.dtype:
             w = torch.cat([pa.weight, pb.weight], dim=0).to(x.dtype)
             self._ab_weight = w
-        ab = F.linear(x, w)
+            # cuBLAS picks a 3x slower kernel for F.linear at M=2..4 than for x @ W^T stored [in, out]
+            self._ab_weight_t = w.t().contiguous()
+        ab = F.linear(x, w) if x.numel() == x.shape[-1] else x @ self._ab_weight_t
         a, b = ab[..., : self.num_v_heads], ab[..., self.num_v_heads :]
         if pa._forward_hooks:
             a = apply_forward_hooks(pa, x, a)
@@ -262,9 +264,14 @@ class GatedDeltaNet(nn.Module):
         b, m, _ = x.shape
         mixed, z = w4a8_grouped_linear((self.in_proj_qkv, self.in_proj_z), x)
         a_raw, b_raw = self._raw_ab(x)
-        # one kernel: causal depthwise conv over [state | new tokens] + silu, token major
-        conv = _conv_step_op(cache.conv, mixed, self.conv1d.weight, ctx.commit)  # [B, M, C]
-        q, k, v = self._heads(conv)
+        # one kernel: causal depthwise conv over [state | new tokens] + silu, written as
+        # contiguous q / k / v sections (fla copies any strided input, i.e. at M > 1)
+        kd = self.key_dim
+        conv = _conv_step_op(cache.conv, mixed, self.conv1d.weight, ctx.commit, kd, 2 * kd)
+        n = b * m
+        q = conv[: n * kd].view(b, m, self.num_k_heads, self.head_k_dim)
+        k = conv[n * kd : 2 * n * kd].view(b, m, self.num_k_heads, self.head_k_dim)
+        v = conv[2 * n * kd :].view(b, m, self.num_v_heads, self.head_v_dim)
         # the decay / beta activations run inside the recurrent kernel
         core, final = _fla()[2](
             q, k, v, g=a_raw.float(), beta=b_raw, initial_state=cache.rec, output_final_state=True,
@@ -284,23 +291,28 @@ class GatedDeltaNet(nn.Module):
         q, k, v, a_raw, b_raw, mixed = cache.spec
         full = torch.cat([cache.conv, mixed.transpose(1, 2)], dim=-1)  # [B, C, ks-1+M]
         beta, g = self._gates(a_raw, b_raw)
-        keep_h = keep.view(1, -1, 1).to(g.dtype)
+        # keep [M] and a scalar accepted, or per row [B, M] and [B]
+        keep_h = keep.reshape(-1, keep.shape[-1], 1).to(g.dtype)
         _, final = _fla()[2](
             q, k, v, g=g * keep_h, beta=beta * keep_h.to(beta.dtype), initial_state=cache.rec,
             output_final_state=True, use_qk_l2norm_in_kernel=True,
         )
         cache.rec.copy_(final)
         ks = self.conv_kernel_size - 1
-        idx = accepted.view(1) + 1 + torch.arange(ks, device=full.device)
-        cache.conv.copy_(full.index_select(-1, idx))
+        idx = accepted.view(-1, 1) + 1 + torch.arange(ks, device=full.device)
+        if keep.dim() == 2:
+            cache.conv.copy_(full.gather(-1, idx[:, None, :].expand(-1, full.shape[1], -1)))
+        else:
+            cache.conv.copy_(full.index_select(-1, idx[0]))
         cache.spec = None
 
 
 def decode_attention(q, k_cache, v_cache, qpos, scale, min_key: int = 0):
     """Single-step GQA attention of M queries against the whole static cache.
-    q [B,Hq,M,D]; caches [B,Hk,L,D]; qpos [M] absolute positions. Scores in fp32
-    straight from the bf16 GEMM (sink logits overflow a bf16 score tensor)."""
-    if decode_attention_fused_ok(q, k_cache):
+    q [B,Hq,M,D]; caches [B,Hk,L,D]; qpos [M] absolute positions, or [B, M] when each
+    row has its own. Scores in fp32 straight from the bf16 GEMM (sink logits overflow a
+    bf16 score tensor)."""
+    if qpos.dim() == 1 and decode_attention_fused_ok(q, k_cache):
         return _decode_attn_op(q, k_cache, v_cache, qpos, scale, min_key)
     b, hq, m, d = q.shape
     hk, L = k_cache.shape[1], k_cache.shape[2]
@@ -309,10 +321,11 @@ def decode_attention(q, k_cache, v_cache, qpos, scale, min_key: int = 0):
     kT = k_cache.reshape(b * hk, L, d).transpose(-1, -2)
     scores = torch.bmm(qg, kT, out_dtype=torch.float32).view(b * hk, g, m, L) * scale
     keys = torch.arange(L, device=q.device)
-    allowed = keys[None, :] <= qpos[:, None]  # [M, L]
+    allowed = keys <= qpos[..., None]  # [M, L] or [B, M, L]
     if min_key > 0:
-        allowed = allowed & (keys[None, :] >= min_key)
-    scores = scores.masked_fill(~allowed[None, None], float("-inf"))
+        allowed = allowed & (keys >= min_key)
+    blocked = ~allowed[None, None] if qpos.dim() == 1 else ~allowed.repeat_interleave(hk, dim=0)[:, None]
+    scores = scores.masked_fill(blocked, float("-inf"))
     probs = torch.softmax(scores, dim=-1).to(q.dtype).view(b * hk, g * m, L)
     out = torch.bmm(probs, v_cache.reshape(b * hk, L, d))  # [B*hk, g*m, d]
     return out.view(b, hk, g, m, d).reshape(b, hq, m, d)
@@ -354,8 +367,13 @@ class GatedAttention(nn.Module):
                 cache.v[:, :, start : start + t].copy_(v)
             o = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True, scale=self.scaling)
         else:
-            cache.k.index_copy_(2, ctx.pos_idx, k)
-            cache.v.index_copy_(2, ctx.pos_idx, v)
+            if ctx.pos_idx.dim() == 2:
+                slots = ctx.pos_idx[:, None, :, None].expand_as(k)
+                cache.k.scatter_(2, slots, k)
+                cache.v.scatter_(2, slots, v)
+            else:
+                cache.k.index_copy_(2, ctx.pos_idx, k)
+                cache.v.index_copy_(2, ctx.pos_idx, v)
             o = decode_attention(q, cache.k, cache.v, ctx.qpos, self.scaling, ctx.min_key)
         o = o.transpose(1, 2).reshape(b, t, -1) * torch.sigmoid(gate)
         return self.o_proj(o)
@@ -546,15 +564,68 @@ class Qwen38ForConditionalGeneration(nn.Module):
 # ------------------------------------------------------------------ generation
 
 
+class VocabPrefixHead:
+    """lm_head restricted to the first `rows` token ids, for the MTP drafts: the
+    draft argmax reads only that slice of the vocab. A draft only proposes; the verify
+    pass runs the full lm_head, so the output is unchanged and only acceptance can drop
+    (when the true next token lies outside the prefix). Plain linears and convrot int8
+    storage; None from build() for anything else."""
+
+    def __init__(self, lm_head: nn.Module, rows: int):
+        self.lm_head = lm_head
+        self.rows = rows
+        self.weight = None
+        self.qdata = None
+        q = getattr(lm_head, "ostris_quantizer", None)
+        if q is None:
+            self.weight = lm_head.weight[:rows]
+        else:
+            qdata, _, _ = q._gemv_args(lm_head)
+            self.qdata = qdata[:rows]
+            self.scales_u8 = q._scales_u8(lm_head)[: 4 * rows]
+
+    @staticmethod
+    def build(lm_head: nn.Module, rows: int) -> Optional["VocabPrefixHead"]:
+        from toolkit.util.convrot_quant import ConvRotInt8Quantizer
+        from toolkit.util.convrot_w4a8_quant import ConvRotW4A8Quantizer
+
+        if rows <= 0 or rows >= lm_head.out_features or lm_head.bias is not None:
+            return None
+        q = getattr(lm_head, "ostris_quantizer", None)
+        if q is None:
+            return VocabPrefixHead(lm_head, rows) if isinstance(lm_head, nn.Linear) else None
+        if type(q) is not ConvRotInt8Quantizer or isinstance(q, ConvRotW4A8Quantizer):
+            return None
+        args = q._gemv_args(lm_head)
+        if args is None or args[1] is not None or args[2] != 8:
+            return None
+        return VocabPrefixHead(lm_head, rows)
+
+    def __call__(self, hidden: torch.Tensor) -> torch.Tensor:
+        if self.weight is not None:
+            return F.linear(hidden, self.weight)
+        from toolkit.util.convrot_quant import _int8_gemv_prepared_op
+
+        q = self.lm_head.ostris_quantizer
+        if not q.gemv_ok(self.lm_head, hidden):
+            return self.lm_head(hidden)[..., : self.rows]
+        xq, xs = q.prepare_act(self.lm_head, hidden)
+        m = hidden.numel() // hidden.shape[-1]
+        out = _int8_gemv_prepared_op(xq, xs, self.qdata, self.scales_u8, None, m, str(hidden.dtype).split(".")[-1])
+        return out.reshape(*hidden.shape[:-1], self.rows)
+
+
 class Qwen38Generator:
     """Greedy generation with static caches and CUDA-graph decode steps; optional MTP
     speculative decoding (draft depth D). One instance per model; caches and graphs
     are reused across prompts and rebuilt when the length budget grows."""
 
-    def __init__(self, model: Qwen38ForConditionalGeneration, use_cuda_graph: bool = True):
+    def __init__(self, model: Qwen38ForConditionalGeneration, use_cuda_graph: bool = True, draft_vocab: int = 0):
         self.model = model
         self.cfg = model.text_config
         self.use_cuda_graph = use_cuda_graph
+        # MTP drafts argmax over the first draft_vocab token ids only (0 = full vocab)
+        self.draft_head = VocabPrefixHead.build(model.lm_head, draft_vocab) if draft_vocab else None
         self.cache: Optional[Qwen38Cache] = None
         self.mtp_cache: Optional[Qwen38Cache] = None
         self.max_len = 0
@@ -593,6 +664,11 @@ class Qwen38Generator:
     def _lm_head_argmax(self, hidden: torch.Tensor) -> torch.Tensor:
         return self.model.lm_head(hidden).argmax(dim=-1)
 
+    def _draft_argmax(self, hidden: torch.Tensor) -> torch.Tensor:
+        if self.draft_head is None:
+            return self._lm_head_argmax(hidden)
+        return self.draft_head(hidden).argmax(dim=-1)
+
     # ---------------- step bodies (graph-capturable: no host syncs)
 
     def _plain_step(self):
@@ -620,7 +696,7 @@ class Qwen38Generator:
             ctx = DecodeCtx(pos_idx=p, qpos=p, cos=None, sin=None, min_key=1)
             ctx.cos, ctx.sin = self._cos_sin(p)
             normed, pre = model.mtp(self._embed(tok_in), hid_in, ctx.cos, ctx.sin, mtp_cache.layers[0], ctx)
-            tok_in = self._lm_head_argmax(normed)
+            tok_in = self._draft_argmax(normed)
             hid_in = pre
             drafts.append(tok_in)
         drafts = torch.cat(drafts, dim=1)  # [B, D]
