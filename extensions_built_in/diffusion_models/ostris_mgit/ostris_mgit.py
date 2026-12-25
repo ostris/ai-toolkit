@@ -40,6 +40,23 @@ model_kwargs:
                              the code feature loss (default 0.2). The others count as 0 in the batch mean.
     sample_temperature       the draw temperature of the first sampling step (default 1)
     sample_temperature_end   and of the last, linear between (default 0.2)
+    sample_overwrite_locked  false (default): locked cells stay fixed. true / "temp": on every
+                             sampling step, overwrite previously locked cells whose current code
+                             falls below sample_overwrite_ratio using the step's sampling
+                             temperature and sample CFG. "argmax": overwrite them with argmax.
+    sample_overwrite_ratio   when sample_overwrite_locked is enabled, overwrite a locked cell only
+                             when prob(current_code) / prob(best_code) < this (0 to 1, default
+                             0.01; 1 = overwrite all locked cells unconditionally).
+    corrupt_known_chance     training: share of known (unmasked) cells corrupted to a random wrong
+                             code (0 to 1, default 0). Known-cell CE runs whenever
+                             clean_known_loss_weight > 0 or (corrupt_known_chance > 0 and
+                             corrupt_known_loss_weight > 0); logged unscaled as loss/ce_known,
+                             loss/ce_known_clean, loss/ce_known_corrupt, and ar/corrupt_frac.
+    clean_known_loss_weight    multiplier on CE loss for uncorrupted known cells (default 10 when
+                             corrupt_known_chance > 0, else 0; set > 0 with corrupt_known_chance 0
+                             for clean-only known loss).
+    corrupt_known_loss_weight  multiplier on CE loss for corrupted known cells (default 1 when
+                             corrupt_known_chance > 0, else 0).
     use_as_control_chance    training: the chance (default 0) that an image without a control image
                              is used as its own image prompt in place of its caption. Logged as
                              ar/control_rows, the share of the batch's images with an image prompt.
@@ -138,6 +155,29 @@ class OstrisMGITModel(BaseModel):
         self.siglip_loss_cutoff = float(kw.get("siglip_loss_cutoff", 0.2) or 0.0)
         self.sample_temperature = float(kw.get("sample_temperature", 1.0))
         self.sample_temperature_end = float(kw.get("sample_temperature_end", 0.2))
+        ow = kw.get("sample_overwrite_locked", False)
+        if isinstance(ow, bool):
+            self.sample_overwrite_locked = "temp" if ow else None
+        elif ow in (None, "", "false", "False", "none", "off"):
+            self.sample_overwrite_locked = None
+        elif ow in ("temp", "argmax", "true", "True"):
+            self.sample_overwrite_locked = "argmax" if ow == "argmax" else "temp"
+        else:
+            raise ValueError(f"{self.arch}: sample_overwrite_locked must be false, true/'temp', or 'argmax', got {ow!r}")
+        self.sample_overwrite_ratio = float(kw.get("sample_overwrite_ratio", 0.01))
+        if not 0.0 <= self.sample_overwrite_ratio <= 1.0:
+            raise ValueError(f"{self.arch}: sample_overwrite_ratio must be from 0 to 1, got {kw.get('sample_overwrite_ratio')!r}")
+        self.corrupt_known_chance = float(kw.get("corrupt_known_chance", 0.0) or 0.0)
+        if not 0.0 <= self.corrupt_known_chance <= 1.0:
+            raise ValueError(f"{self.arch}: corrupt_known_chance must be from 0 to 1, got {kw.get('corrupt_known_chance')!r}")
+        default_clean = 10.0 if self.corrupt_known_chance > 0 else 0.0
+        default_corrupt = 1.0 if self.corrupt_known_chance > 0 else 0.0
+        self.clean_known_loss_weight = float(kw.get("clean_known_loss_weight", default_clean) or 0.0)
+        if self.clean_known_loss_weight < 0.0:
+            raise ValueError(f"{self.arch}: clean_known_loss_weight must be >= 0, got {kw.get('clean_known_loss_weight')!r}")
+        self.corrupt_known_loss_weight = float(kw.get("corrupt_known_loss_weight", default_corrupt) or 0.0)
+        if self.corrupt_known_loss_weight < 0.0:
+            raise ValueError(f"{self.arch}: corrupt_known_loss_weight must be >= 0, got {kw.get('corrupt_known_loss_weight')!r}")
         self.use_as_control_chance = float(kw.get("use_as_control_chance", 0.0) or 0.0)
         self.lock_by_group = bool(kw.get("lock_by_group", False))
         if not 0.0 <= self.use_as_control_chance <= 1.0:
@@ -416,27 +456,63 @@ class OstrisMGITModel(BaseModel):
             ids, valid = self._stack_ids(ids_list)
             vision = vision or None
             masked = self._train_code_mask(indices)
+            input_indices = indices
+            use_known_loss = self.clean_known_loss_weight > 0 or (self.corrupt_known_chance > 0 and self.corrupt_known_loss_weight > 0)
+            corrupt = torch.zeros_like(masked) if use_known_loss else None
+            if self.corrupt_known_chance > 0:
+                corrupt = (~masked) & (torch.rand_like(masked, dtype=torch.float32) < self.corrupt_known_chance)
+                if bool(corrupt.any()):
+                    codebook = self.code_tokenizer.cfg.codebook_size
+                    # non-zero shift guarantees a wrong code on every corrupted cell
+                    shift = torch.randint(1, codebook, indices.shape, device=device)
+                    input_indices = torch.where(corrupt.view_as(indices), (indices + shift) % codebook, indices)
 
         # one sequence, not encode_text + forward_image: one block compile
-        states = transformer.forward_joint(indices, ~masked.view_as(indices), ids, valid, vision=vision)
+        states = transformer.forward_joint(input_indices, ~masked.view_as(indices), ids, valid, vision=vision)
         # the cutoff: an image takes part in the code feature loss only with at least that share of
         # its cells known; the others count as 0 in the batch mean (the log is the mean over the ones that took part)
         code_rows = (1.0 - masked.float().mean(1)) >= self.siglip_loss_cutoff
         use_code_image = self.code_siglip_loss_weight > 0 and bool(code_rows.any())
-        ce, digit_weights = self._masked_ce(states[masked], indices.flatten(1)[masked], use_code_image)
-        # mean over each row's masked cells, then over rows
-        weight = (1.0 / (masked.sum(1, keepdim=True) * bs)).expand_as(masked)[masked]
-        loss = (ce * weight).sum()
-        logs = {"loss/ce": loss.detach().item(), "ar/masked_frac": masked.float().mean().item()}
+        if use_known_loss:
+            n_cells = masked.shape[1]
+            ce_all, digit_weights = self._masked_ce(states.reshape(-1, states.shape[-1]), indices.flatten(), use_code_image)
+            ce_all = ce_all.view(bs, n_cells)
+            # masked CE keeps the standard scale; clean and corrupted known cells are weighted separately
+            weight_masked = (1.0 / (masked.sum(1, keepdim=True) * bs)).expand_as(masked)
+            loss_masked = (ce_all * weight_masked * masked).sum()
+            clean_known = (~masked) & (~corrupt)
+            loss_clean = (ce_all * clean_known).sum() / (bs * n_cells)
+            loss_corrupt = (ce_all * corrupt).sum() / (bs * n_cells)
+            loss = loss_masked + self.clean_known_loss_weight * loss_clean + self.corrupt_known_loss_weight * loss_corrupt
+            logs = {
+                "loss/ce": loss_masked.detach().item(),
+                "loss/ce_known": (loss_clean + loss_corrupt).detach().item(),
+                "ar/masked_frac": masked.float().mean().item(),
+            }
+            if self.corrupt_known_chance > 0:
+                logs["ar/corrupt_frac"] = corrupt.float().mean().item()
+            if bool(clean_known.any()):
+                logs["loss/ce_known_clean"] = ce_all[clean_known].detach().mean().item()
+            if bool(corrupt.any()):
+                logs["loss/ce_known_corrupt"] = ce_all[corrupt].detach().mean().item()
+        else:
+            ce, digit_weights = self._masked_ce(states[masked], indices.flatten(1)[masked], use_code_image)
+            # mean over each row's masked cells, then over rows
+            weight = (1.0 / (masked.sum(1, keepdim=True) * bs)).expand_as(masked)[masked]
+            loss = (ce * weight).sum()
+            logs = {"loss/ce": loss.detach().item(), "ar/masked_frac": masked.float().mean().item()}
         if vision is not None or self.use_as_control_chance > 0:
             logs["ar/control_rows"] = (has_control | own_control).float().mean().item()
         if use_code_image:
             if self.siglip_loss is None:
                 self.print_and_status_update(f"Loading the feature loss encoder ({SIGLIP_REPO})")
                 self.siglip_loss = SiglipFeatureLoss(device)
-            # known cells: their codes; masked cells: the head's best code, gradient to its digit distributions
-            weights = self.code_tokenizer.digit_weights(indices)
-            weights.view(bs, masked.shape[1], -1)[masked] = digit_weights.to(weights.dtype)
+            if use_known_loss:
+                weights = digit_weights.view(bs, indices.shape[1] * indices.shape[2], -1)
+            else:
+                # known cells: their codes; masked cells: the head's best code, gradient to its digit distributions
+                weights = self.code_tokenizer.digit_weights(indices)
+                weights.view(bs, masked.shape[1], -1)[masked] = digit_weights.to(weights.dtype)
             decoded = self.code_tokenizer.decode_weights(weights[code_rows], indices.shape[1], indices.shape[2])
             code_siglip_mse = self.siglip_loss(decoded, images[code_rows])
             loss = loss + self.code_siglip_loss_weight * code_siglip_mse * code_rows.float().mean()
@@ -471,21 +547,56 @@ class OstrisMGITModel(BaseModel):
             states = transformer.forward_image(grid, known, cond)[0]
             if uncond is not None:
                 states_uncond = transformer.forward_image(grid, known, uncond)[0]
-            picked = []
-            for chunk in free.split(LOGITS_CHUNK):
-                logits = transformer.code_logits(states[chunk])
-                if uncond is not None:
-                    logits_uncond = transformer.code_logits(states_uncond[chunk])
-                    logits = logits_uncond + guidance * (logits - logits_uncond)
-                probs = torch.softmax(logits / temperature, dim=-1)
-                u = torch.rand(chunk.shape[0], 1, generator=generator).to(device) * probs.sum(-1, keepdim=True)
-                picked.append(torch.searchsorted(probs.cumsum(-1), u).clamp_(max=probs.shape[-1] - 1)[:, 0])
-            picked = torch.cat(picked)
+
+            def draw(cell_idx: torch.Tensor, temp: float, cur_codes: Optional[torch.Tensor] = None, ratio_thresh: float = 1.0) -> torch.Tensor:
+                out = []
+                for start in range(0, cell_idx.shape[0], LOGITS_CHUNK):
+                    chunk = cell_idx[start : start + LOGITS_CHUNK]
+                    logits = transformer.code_logits(states[chunk])
+                    if uncond is not None:
+                        logits_uncond = transformer.code_logits(states_uncond[chunk])
+                        logits = logits_uncond + guidance * (logits - logits_uncond)
+                    if cur_codes is not None and ratio_thresh < 1.0:
+                        cur = cur_codes[start : start + LOGITS_CHUNK]
+                        cur_logit = logits.gather(-1, cur[:, None])[:, 0]
+                        max_logit = logits.max(-1).values
+                        bad = torch.exp(cur_logit - max_logit) < ratio_thresh
+                        updated = cur.clone()
+                        if bool(bad.any()):
+                            bad_pos = bad.nonzero().flatten()
+                            bad_logits = logits[bad_pos]
+                            if temp <= 0.0:
+                                updated[bad_pos] = bad_logits.argmax(-1)
+                            else:
+                                probs = torch.softmax(bad_logits / temp, dim=-1)
+                                u = torch.rand(bad_pos.shape[0], 1, generator=generator).to(device) * probs.sum(-1, keepdim=True)
+                                updated[bad_pos] = torch.searchsorted(probs.cumsum(-1), u).clamp_(max=probs.shape[-1] - 1)[:, 0]
+                        out.append(updated)
+                    elif temp <= 0.0:
+                        out.append(logits.argmax(-1))
+                    else:
+                        probs = torch.softmax(logits / temp, dim=-1)
+                        u = torch.rand(chunk.shape[0], 1, generator=generator).to(device) * probs.sum(-1, keepdim=True)
+                        out.append(torch.searchsorted(probs.cumsum(-1), u).clamp_(max=probs.shape[-1] - 1)[:, 0])
+                return torch.cat(out)
+
             # the cosine schedule: 0 left after the last step; at least one cell locks per step
             left = min(int(n * math.cos(math.pi / 2 * (s + 1) / steps)), free.shape[0] - 1) if s < steps - 1 else 0
             keep = (-rank[free]).topk(free.shape[0] - left).indices
-            codes[0, free[keep]] = picked[keep]
-            locked[free[keep]] = True
+            newly = free[keep]
+            if self.sample_overwrite_locked is None:
+                picked = draw(free, temperature)
+                codes[0, newly] = picked[keep]
+                locked[newly] = True
+            else:
+                prev_locked = locked.nonzero().flatten()
+                codes[0, newly] = draw(newly, temperature)
+                if prev_locked.numel() > 0 and self.sample_overwrite_ratio > 0.0:
+                    ow_temp = 0.0 if self.sample_overwrite_locked == "argmax" else temperature
+                    codes[0, prev_locked] = draw(
+                        prev_locked, ow_temp, cur_codes=codes[0, prev_locked], ratio_thresh=self.sample_overwrite_ratio
+                    )
+                locked[newly] = True
         return codes.view(shape)
 
     def _sample_text(self, embeds, prompt: str) -> dict:
