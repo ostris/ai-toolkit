@@ -678,6 +678,7 @@ class Automagic5(Automagic3):
             for p in pool_params:
                 self._param_pool_index[p] = pi
         n = len(self._pools)
+        self._pool_lr_t = [None] * n
         self._group_dot = [None] * n
         self._group_denom = [None] * n
         self._group_sig_mean = [None] * n
@@ -707,11 +708,20 @@ class Automagic5(Automagic3):
     def _init_state(self, p: torch.Tensor, group: dict) -> None:
         state = self.state[p]
         state["step"] = 0
-        state["lr"] = torch.tensor(
-            min(max(float(group["lr"]), group["min_lr"]), group["max_lr"]),
-            dtype=torch.float32,
-            device=p.device,
-        )
+        # Inherit live pool lr so dropped/restarted params (e.g. merge_network_on_save) never desync
+        pi = self._param_pool_index.get(p)
+        pool_lr = self._pool_lr_t[pi] if pi is not None else None
+        if pool_lr is not None:
+            state["lr"] = pool_lr.to(device=p.device, dtype=torch.float32, copy=True)
+        else:
+            lr_t = torch.tensor(
+                min(max(float(group["lr"]), group["min_lr"]), group["max_lr"]),
+                dtype=torch.float32,
+                device=p.device,
+            )
+            state["lr"] = lr_t
+            if pi is not None:
+                self._pool_lr_t[pi] = lr_t.clone()
         state["recent_move"] = torch.zeros(p.shape, dtype=torch.int8, device=p.device)
         state["move_scale"] = torch.tensor(1.0, dtype=torch.float32, device=p.device)
         if p.dim() >= 2:
@@ -1201,17 +1211,35 @@ class Automagic5(Automagic3):
                 min=1e-30
             )
             factor = torch.exp(snr * self.lr_rate)
+            pool_lr = self._pool_lr_t[pi]
+            if pool_lr is None:
+                for p in pool_params:
+                    st = self.state.get(p)
+                    if st is not None and "lr" in st:
+                        pool_lr = st["lr"].clone()
+                        break
+                if pool_lr is None:
+                    pool_lr = torch.tensor(
+                        min(max(float(group["lr"]), group["min_lr"]), group["max_lr"]),
+                        dtype=torch.float32,
+                        device=factor.device,
+                    )
+                self._pool_lr_t[pi] = pool_lr
+            f = factor if factor.device == pool_lr.device else factor.to(pool_lr.device)
+            pool_lr.mul_(f).clamp_(min=group["min_lr"], max=group["max_lr"])
             for p in pool_params:
                 st = self.state.get(p)
                 if st is None or "lr" not in st:
                     continue
                 lr_t = st["lr"]
-                f = factor if factor.device == lr_t.device else factor.to(lr_t.device)
-                lr_t.mul_(f).clamp_(min=group["min_lr"], max=group["max_lr"])
+                lr_t.copy_(pool_lr if pool_lr.device == lr_t.device else pool_lr.to(lr_t.device))
             self._group_dot[pi] = None
             self._group_denom[pi] = None
 
-    def _pool_lr(self, group: dict, pool_params: list) -> float:
+    def _pool_lr(self, pi: int, group: dict, pool_params: list) -> float:
+        pool_lr = self._pool_lr_t[pi] if pi < len(self._pool_lr_t) else None
+        if pool_lr is not None:
+            return float(pool_lr)
         for p in pool_params:
             st = self.state.get(p)
             if st is not None and "lr" in st:
@@ -1220,10 +1248,10 @@ class Automagic5(Automagic3):
 
     def get_learning_rates(self) -> list:
         by_group = {id(g): [0.0, 0] for g in self.param_groups}
-        for group, pool_params, _, n in self._pools:
+        for pi, (group, pool_params, _, n) in enumerate(self._pools):
             acc = by_group.get(id(group))
             if acc is not None:
-                acc[0] += self._pool_lr(group, pool_params) * n
+                acc[0] += self._pool_lr(pi, group, pool_params) * n
                 acc[1] += n
         return [
             by_group[id(g)][0] / by_group[id(g)][1]
@@ -1234,8 +1262,8 @@ class Automagic5(Automagic3):
 
     def get_avg_learning_rate(self) -> float:
         weighted, total = 0.0, 0
-        for group, pool_params, _, n in self._pools:
-            weighted += self._pool_lr(group, pool_params) * n
+        for pi, (group, pool_params, _, n) in enumerate(self._pools):
+            weighted += self._pool_lr(pi, group, pool_params) * n
             total += n
         if total > 0:
             return weighted / total
@@ -1246,9 +1274,9 @@ class Automagic5(Automagic3):
         if len(self._pools) <= 1:
             return {}
         by_role = {}
-        for group, pool_params, role, n in self._pools:
+        for pi, (group, pool_params, role, n) in enumerate(self._pools):
             acc = by_role.setdefault(role, [0.0, 0])
-            acc[0] += self._pool_lr(group, pool_params) * n
+            acc[0] += self._pool_lr(pi, group, pool_params) * n
             acc[1] += n
         return {
             f"lr/{role}": weighted / total
@@ -1286,7 +1314,7 @@ class Automagic5(Automagic3):
 
         # Sync each vote pool to the geometric median of its saved LRs
         pool_med = {}
-        for pi, (_, pool_params, _, _) in enumerate(self._pools):
+        for pi, (pool_group, pool_params, _, _) in enumerate(self._pools):
             lrs = []
             for p in pool_params:
                 orig = param_saved_state.get(p)
@@ -1298,12 +1326,15 @@ class Automagic5(Automagic3):
                     lrs.append(lr_src)
             if lrs:
                 dev = lrs[0].device
-                pool_med[pi] = (
+                med = (
                     torch.stack([t.to(torch.float32).to(dev) for t in lrs])
                     .log_()
                     .median()
                     .exp_()
                 )
+                med = med.clamp(min=pool_group["min_lr"], max=pool_group["max_lr"])
+                pool_med[pi] = med
+                self._pool_lr_t[pi] = med.clone()
 
         for group in self.param_groups:
             for p in group["params"]:
@@ -1389,4 +1420,4 @@ class Automagic5(Automagic3):
                         if isinstance(ea, torch.Tensor) and ea.shape == p.shape
                         else torch.zeros(p.shape, dtype=torch.float32, device=p.device)
                     )
-        self._rebuild_group_index()
+        # Pool index and _pool_lr_t were already built above; avoid wiping _pool_lr_t
