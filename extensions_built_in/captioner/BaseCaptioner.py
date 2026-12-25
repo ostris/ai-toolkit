@@ -29,6 +29,17 @@ _CAPTION_TOKEN_RE = re.compile(r"<caption\.([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)
 STEP_UPDATE_SECONDS = 5.0
 
 
+def _resolve_caption_device(requested_device: Optional[str]) -> str:
+    device = str(requested_device or "cuda")
+    if device.startswith("cuda") and not torch.cuda.is_available():
+        if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+            print("[AITK] CUDA is not available; falling back to MPS device.")
+            return "mps"
+        print("[AITK] CUDA is not available; falling back to CPU device.")
+        return "cpu"
+    return device
+
+
 class CaptionConfig:
     def __init__(self, **kwargs):
         self.model_name_or_path = kwargs.get("model_name_or_path", None)
@@ -99,7 +110,13 @@ class BaseCaptioner(BaseExtensionProcess):
             self._stop_watcher_started = False
             # self.start_stop_watcher(interval_sec=2.0)
 
-        self.caption_config = self.caption_config_class(**self.get_conf("caption", {}))
+        caption_conf = dict(self.get_conf("caption", {}))
+        if caption_conf.get("device") is None:
+            process_device = self.get_conf("device", None)
+            if process_device:
+                caption_conf["device"] = process_device
+        self.caption_config = self.caption_config_class(**caption_conf)
+        self.caption_config.device = _resolve_caption_device(self.caption_config.device)
         self.model = None
         self.lora_stack = None
         self.processor = None
@@ -268,6 +285,11 @@ class BaseCaptioner(BaseExtensionProcess):
 
     def maybe_compile_models(self):
         if not self.caption_config.compile:
+            return
+        if self.device_torch.type != "cuda":
+            print(
+                f"[AITK] Model compilation is CUDA-only (device is {self.device_torch}); skipping compilation."
+            )
             return
         import importlib.util
 

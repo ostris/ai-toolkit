@@ -6,6 +6,7 @@ import { defaultJobConfig, defaultDatasetConfig, migrateJobConfig } from './jobC
 import { jobTypeOptions } from './options';
 import { JobConfig } from '@/types';
 import { objectCopy } from '@/utils/basic';
+import { isMac } from '@/helpers/basic';
 import { useNestedState, setNestedValue } from '@/utils/hooks';
 import { SelectInput } from '@/components/formInputs';
 import useSettings from '@/hooks/useSettings';
@@ -135,12 +136,16 @@ export default function TrainingForm() {
   }, [runId]);
 
   useEffect(() => {
-    if (isGPUInfoLoaded) {
+    if (isMac()) {
+      if (gpuIDs === null) {
+        setGpuIDs('mps');
+      }
+    } else if (isGPUInfoLoaded) {
       if (gpuIDs === null && gpuList.length > 0) {
         setGpuIDs(`${gpuList[0].index}`);
       }
     }
-  }, [gpuList, isGPUInfoLoaded]);
+  }, [gpuList, isGPUInfoLoaded, gpuIDs]);
 
   useEffect(() => {
     if (isSettingsLoaded) {
@@ -203,14 +208,18 @@ export default function TrainingForm() {
         <div className="flex-1"></div>
         {showAdvancedView && (
           <>
-            <div className="hidden sm:block">
-              <SelectInput
-                value={`${gpuIDs}`}
-                onChange={value => setGpuIDs(value)}
-                options={gpuList.map((gpu: any) => ({ value: `${gpu.index}`, label: `GPU #${gpu.index}` }))}
-              />
-            </div>
-            <div className="hidden sm:block mx-4 bg-gray-200 dark:bg-gray-800 w-1 h-6"></div>
+            {!isMac() && (
+              <>
+                <div className="hidden sm:block">
+                  <SelectInput
+                    value={`${gpuIDs}`}
+                    onChange={value => setGpuIDs(value)}
+                    options={gpuList.map((gpu: any) => ({ value: `${gpu.index}`, label: `GPU #${gpu.index}` }))}
+                  />
+                </div>
+                <div className="hidden sm:block mx-4 bg-gray-200 dark:bg-gray-800 w-1 h-6"></div>
+              </>
+            )}
             <div className="hidden md:block">
               <Button className="text-gray-200 bg-gray-800 px-3 py-1 rounded-md" onClick={handleImportConfig}>
                 Import Config

@@ -265,13 +265,14 @@ class ConvRot8Experts(torch.nn.Module):
         """Keep the int8 banks in (pinned) system RAM; forward streams only
         the routed experts' rows to the GPU per layer call."""
         self.offload_device = device
-        try:
-            self.gate_up_q = self.gate_up_q.pin_memory()
-            self.down_q = self.down_q.pin_memory()
-            self.gate_up_s = self.gate_up_s.pin_memory()
-            self.down_s = self.down_s.pin_memory()
-        except RuntimeError:
-            pass  # pinning is a speed optimization only; pageable still works
+        if torch.device(device).type == "cuda":
+            try:
+                self.gate_up_q = self.gate_up_q.pin_memory()
+                self.down_q = self.down_q.pin_memory()
+                self.gate_up_s = self.gate_up_s.pin_memory()
+                self.down_s = self.down_s.pin_memory()
+            except RuntimeError:
+                pass  # pinning is a speed optimization only; pageable still works
         # the hadamard matrices are tiny — keep them resident
         self.gate_up_h = self.gate_up_h.to(device)
         self.down_h = self.down_h.to(device)
@@ -931,6 +932,9 @@ class Qwen3OmniCaptioner(BaseCaptioner):
         the per-kernel python/launch gaps that cap GPU utilization at small
         batch sizes. First video per batch shape is slow (compile warmup)."""
         if not self.caption_config.compile:
+            return
+        if self.device_torch.type != "cuda":
+            print(f"[AITK] Compiled decode requires CUDA (device is {self.device_torch}); skipping.")
             return
         if self.caption_config.layer_offloading:
             # cuda graphs need every tensor GPU-resident; offloaded weights
