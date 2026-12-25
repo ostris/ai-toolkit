@@ -560,7 +560,7 @@ class Wan21(BaseModel):
         return noise_pred
 
     def get_prompt_embeds(self, prompt: str) -> PromptEmbeds:
-        if self.pipeline.text_encoder.device != self.device_torch:
+        if self.pipeline.text_encoder.device.type != self.device_torch.type:
             self.pipeline.text_encoder.to(self.device_torch)
         prompt_embeds, _ = self.pipeline.encode_prompt(
             prompt,
