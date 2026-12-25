@@ -928,6 +928,11 @@ class Qwen4Generator(Qwen38Generator):
         self.h_buf = torch.zeros(batch, 1, cfg.hc_count * cfg.hidden_size, dtype=self.dtype, device=self.device)
         self.out_buf = torch.zeros(1 + 16, dtype=torch.long, device=self.device)
         self.draft_buf = torch.zeros(batch, 16, dtype=torch.long, device=self.device)
+        # host-fed n-gram rows: fixed storage, the decode graphs keep its address
+        self.feed_bufs = [
+            torch.zeros(batch, 17, t.table.shape[1] * t.ngram_heads_offsets.shape[0], dtype=self.dtype, device=self.device)
+            for t in self.tables
+        ]
 
     # ---------------- step bodies (graph-capturable: no host syncs)
 
@@ -1158,9 +1163,8 @@ class Qwen4Generator(Qwen38Generator):
         tables = self.tables
         n = self.cfg.ngram_size
         hist = [self.cfg.eos_token_id] * (n - 1) + input_ids[0].tolist()
-        for table in tables:
-            dim = table.table.shape[1] * table.ngram_heads_offsets.shape[0]
-            table.feed = torch.zeros(1, 17, dim, dtype=self.dtype, device=self.device)
+        for table, buf in zip(tables, self.feed_bufs):
+            table.feed = buf
 
         def feed(tokens):
             for table in tables:
@@ -1172,7 +1176,7 @@ class Qwen4Generator(Qwen38Generator):
             draft = self._capture(("mtp_draft", mtp_depth), lambda: self._mtp_draft(mtp_depth))
             verify = self._capture(("mtp_verify", mtp_depth), lambda: self._mtp_verify(mtp_depth))
         else:
-            step = self._capture(("plain",), self._plain_step)
+            step = self._capture(("plain_host",), self._plain_step)
         n_steps = 0
         n_accepted = 0
         nt = out[-1]
