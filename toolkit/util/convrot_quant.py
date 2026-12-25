@@ -244,7 +244,14 @@ def _e4m3_triton_ok(device) -> bool:
     key = str(device)
     if key not in _e4m3_triton_ok_cache:
         try:
-            _e4m3_triton_ok_cache[key] = torch.cuda.get_device_capability(device) >= (8, 9)
+            if torch.version.hip is not None:
+                # ROCm reports the gfx version as the capability; OCP e4m3 is
+                # native on RDNA4 and gfx950 only
+                arch = torch.cuda.get_device_properties(device).gcnArchName
+                ok = arch.startswith(("gfx12", "gfx950"))
+            else:
+                ok = torch.cuda.get_device_capability(device) >= (8, 9)
+            _e4m3_triton_ok_cache[key] = ok
         except Exception:
             _e4m3_triton_ok_cache[key] = False
     return _e4m3_triton_ok_cache[key]
@@ -623,6 +630,8 @@ def _fp4_gemm_supported(device) -> bool:
     supported = (
         device.type == "cuda"
         and torch.cuda.is_available()
+        # ROCm reports the gfx major here, so RDNA3/4 would read as sm_100+
+        and torch.version.hip is None
         and torch.cuda.get_device_capability(device)[0] >= 10  # Blackwell
     )
     if not supported and not _warned_no_fp4:
@@ -2244,12 +2253,24 @@ def _get_int8_gemv_kernel():
         return _int8_gemv_kernel
     triton, tl, _ = _import_triton()
 
-    @triton.jit
-    def _dp4a(a, b, c):
-        return tl.inline_asm_elementwise(
-            "dp4a.s32.s32 $0, $1, $2, $3;", "=r,r,r,r", [a, b, c],
-            dtype=tl.int32, is_pure=True, pack=1,
-        )
+    if torch.version.hip is None:
+
+        @triton.jit
+        def _dp4a(a, b, c):
+            return tl.inline_asm_elementwise(
+                "dp4a.s32.s32 $0, $1, $2, $3;", "=r,r,r,r", [a, b, c],
+                dtype=tl.int32, is_pure=True, pack=1,
+            )
+
+    else:
+
+        @triton.jit
+        def _dp4a(a, b, c):
+            # no PTX on ROCm: the same four int8 products, sign-extended by shifts
+            c += (a << 24 >> 24) * (b << 24 >> 24)
+            c += (a << 16 >> 24) * (b << 16 >> 24)
+            c += (a << 8 >> 24) * (b << 8 >> 24)
+            return c + (a >> 24) * (b >> 24)
 
     @triton.jit
     def int8_gemv_kernel(
