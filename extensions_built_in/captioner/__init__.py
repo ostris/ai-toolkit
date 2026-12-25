@@ -73,6 +73,18 @@ class Qwen38CaptionerExtension(Extension):
         return Qwen38Captioner
 
 
+class Qwen4CaptionerExtension(Extension):
+    uid = "Qwen4Captioner"
+    name = "Qwen 4 Captioner"
+
+    @classmethod
+    def get_process(cls):
+        # import your process class here so it is only loaded when needed and return it
+        from .Qwen4Captioner import Qwen4Captioner
+
+        return Qwen4Captioner
+
+
 class Qwen35CaptionerExtension(Extension):
     uid = "Qwen35Captioner"
     name = "Qwen 3.5 Captioner"
@@ -129,6 +141,7 @@ AI_TOOLKIT_EXTENSIONS = [
     Qwen25OmniCaptionerExtension,
     Qwen35CaptionerExtension,
     Qwen38CaptionerExtension,
+    Qwen4CaptionerExtension,
     MuseGlimmerCaptionerExtension,
     CaptionGroundingExtension,
     Ideogram4CaptionerExtension,

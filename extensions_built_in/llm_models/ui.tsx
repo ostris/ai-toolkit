@@ -232,6 +232,83 @@ export const AI_TOOLKIT_UI_MODELS: ModelArch[] = [
     ),
   },
   {
+    name: "qwen4",
+    label: "Qwen4 35B-A3B",
+    group: "llm",
+    defaults: {
+      // default updates when [selected, unselected] in the UI
+      "config.process[0].model.name_or_path": [
+        "ai-toolkit/Qwen4-35B-A3B/text_encoders/qwen4_35b_a3b_w4a8.safetensors",
+        defaultNameOrPath,
+      ],
+      "config.process[0].model.quantize": [true, false],
+      "config.process[0].model.quantize_te": [false, false],
+      "config.process[0].model.low_vram": [false, false],
+      // the file is already W4A8 (int4 codebook weights and expert banks, int8 activations)
+      "config.process[0].model.qtype": ["convrotw4a8", "qfloat8"],
+      "config.process[0].train.unload_text_encoder": [false, false],
+      "config.process[0].train.noise_scheduler": ["flowmatch", "flowmatch"],
+      "config.process[0].train.batch_size": [1, 1],
+      "config.process[0].sample": [
+        defaultQwen25OmniSampleConfig,
+        defaultSampleConfig,
+      ],
+      // media is encoded on the GPU per step; the cache is optional
+      "config.process[0].datasets[x].cache_latents_to_disk": [false, true],
+      "config.process[0].datasets[x].resolution": [[1024], [512, 768, 1024]],
+      // the caption is the training target; a blank one trains nothing
+      "config.process[0].datasets[x].caption_dropout_rate": [0, 0.05],
+      "config.process[0].model.model_kwargs": [
+        { instruction: "Describe this in detail." },
+        {},
+      ],
+    },
+    disableSections: [
+      "network.conv",
+      "trigger_word",
+      "train.diff_output_preservation",
+      "train.blank_prompt_preservation",
+      "train.unload_text_encoder",
+      "slider",
+    ],
+    additionalSections: [
+      "model.model_kwargs.instruction",
+      "sample.ctrl_img",
+      "datasets.num_frames",
+    ],
+    modelNotes: (
+      <div className="space-y-2">
+        <p>
+          Qwen4 35B-A3B (a mixture-of-experts model: 35B parameters, about 3B
+          active per token) as a text-generating vision-language model: image or
+          video in, text out. Each dataset item is a media file (jpg, png, webp,
+          mp4, ...) with a caption file next to it; the caption is the text the
+          model learns to produce for that media. Video files are used when Num
+          Frames is above 1 and are seen as frames only (no audio).
+        </p>
+        <p>
+          The default checkpoint is our own W4A8 repack in the ComfyUI layout
+          (4-bit codebook weights and expert banks, 8-bit activations), about
+          43 GB, downloaded into the text_encoders folder as{" "}
+          <code>qwen4_35b_a3b_w4a8.safetensors</code> on first use. Generation
+          uses the model&apos;s
+          MTP draft head for speculative decoding
+          (<code>model_kwargs.mtp_depth</code>, default 2) and CUDA-graph decode
+          steps.
+        </p>
+        <p>
+          The instruction in <code>model_kwargs.instruction</code> is the user
+          turn for every training item; use the same wording when captioning
+          with the trained LoRA. Thinking mode is off by default
+          (<code>model_kwargs.enable_thinking</code>). Batch size is 1; the LoRA
+          trains the text stack&apos;s projections (the routed expert banks stay
+          frozen). Watch <code>loss/ce</code>: next-token cross-entropy on the
+          caption.
+        </p>
+      </div>
+    ),
+  },
+  {
     name: "muse_glimmer",
     label: "Muse Glimmer 1.5 30B",
     group: "llm",
