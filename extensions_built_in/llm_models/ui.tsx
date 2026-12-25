@@ -238,7 +238,7 @@ export const AI_TOOLKIT_UI_MODELS: ModelArch[] = [
     defaults: {
       // default updates when [selected, unselected] in the UI
       "config.process[0].model.name_or_path": [
-        "ostris/Qwen4-35B-A3B-W4A8/qwen4_35b_a3b_w4a8.safetensors",
+        "ai-toolkit/Qwen4-35B-A3B/text_encoders/qwen4_35b_a3b_w4a8.safetensors",
         defaultNameOrPath,
       ],
       "config.process[0].model.quantize": [true, false],

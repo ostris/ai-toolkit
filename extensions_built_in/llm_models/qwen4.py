@@ -17,9 +17,9 @@ router and gates are not LoRA targets.
 
 model_kwargs: those of qwen38 (mtp_depth defaults to 2 here), plus
   reasoning_effort       chat-template reasoning level when thinking is on (xhigh | high | low)
-  ngram_device           device of the n-gram table (default: the model device; "cpu"
-                         when model.low_vram is set: ~24 GB of VRAM instead of ~42 GB,
-                         rows are looked up on the host between decode graphs)
+  ngram_device           device of the n-gram table (default "cpu": ~22 GB of VRAM instead
+                         of ~41 GB, rows are looked up on the host between decode graphs;
+                         "gpu" keeps it on the model device)
 """
 
 import json
@@ -39,7 +39,7 @@ from .qwen38 import KIND_IMAGE, KIND_VIDEO, Qwen38LLM
 from .src.qwen4_model import Qwen4Generator, build_sequence_embeds
 
 BASE_REPO = "Qwen/Qwen4-35B-A3B"
-DEFAULT_CHECKPOINT = "ostris/Qwen4-35B-A3B-W4A8/qwen4_35b_a3b_w4a8.safetensors"
+DEFAULT_CHECKPOINT = "ai-toolkit/Qwen4-35B-A3B/text_encoders/qwen4_35b_a3b_w4a8.safetensors"
 PROCESSOR_FILES = ["tokenizer-compat/*", "preprocessor_config.json", "video_preprocessor_config.json"]
 _PROCESSOR_META_KEYS = ("processor_class", "auto_map", "image_processor_type", "video_processor_type")
 
@@ -80,8 +80,9 @@ class Qwen4LLM(Qwen38LLM):
         self.reasoning_effort: Optional[str] = kw.get("reasoning_effort", None)
         # depth 2 measures fastest here (depth 3 drafts are accepted too rarely to pay)
         self.mtp_depth = int(kw.get("mtp_depth", 2))
-        # low_vram: the n-gram table (20 GB of the file) stays in system RAM
-        self.ngram_device = kw.get("ngram_device", None) or ("cpu" if self.model_config.low_vram else None)
+        # the n-gram table (20 GB of the file) stays in system RAM unless asked onto the gpu
+        ngram_device = kw.get("ngram_device", None) or "cpu"
+        self.ngram_device = None if ngram_device in ("gpu", "model") else ngram_device
 
     # ------------------------------------------------------------------
     # loading

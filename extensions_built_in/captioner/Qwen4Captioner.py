@@ -27,8 +27,6 @@ class Qwen4Captioner(Qwen38Captioner):
         from extensions_built_in.llm_models.qwen4 import Qwen4LLM
 
         cc = self.caption_config
-        if cc.low_vram:
-            print("[AITK] low_vram: the Qwen4 n-gram table stays in system RAM (~20 GB), the rest on the GPU.")
         model_config = ModelConfig(
             arch="qwen4",
             name_or_path=cc.model_name_or_path,
@@ -44,7 +42,6 @@ class Qwen4Captioner(Qwen38Captioner):
                 "mtp_depth": cc.mtp_depth if cc.mtp else 0,
                 "cuda_graph": cc.cuda_graph,
                 "video_fps": cc.video_fps,
-                "ngram_device": "cpu" if cc.low_vram else None,
             },
         )
         llm = Qwen4LLM(self.device_torch, model_config, dtype=cc.dtype)
