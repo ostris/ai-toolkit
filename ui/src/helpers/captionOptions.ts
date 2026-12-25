@@ -396,7 +396,7 @@ export const captionerTypes: CaptionOption[] = [
         noCompile: true,
         defaults: {
             'config.process[0].caption.loras': [[], undefined],
-            'config.process[0].caption.model_name_or_path': ['ostris/Qwen4-35B-A3B-W4A8/qwen4_35b_a3b_w4a8.safetensors', defaultNameOrPath],
+            'config.process[0].caption.model_name_or_path': ['ai-toolkit/Qwen4-35B-A3B/text_encoders/qwen4_35b_a3b_w4a8.safetensors', defaultNameOrPath],
             'config.process[0].caption.extensions': [[...extensionsVideo, ...extensionsImage], defaultExtensions],
             'config.process[0].caption.caption_prompt': [defaultImageCaptionPrompt, undefined],
             'config.process[0].caption.max_res': [1024, undefined],
@@ -414,7 +414,7 @@ export const captionerTypes: CaptionOption[] = [
             'config.process[0].caption.compile': [false, false],
         },
         name_or_path_options: [
-            { value: 'ostris/Qwen4-35B-A3B-W4A8/qwen4_35b_a3b_w4a8.safetensors', label: 'ostris/Qwen4-35B-A3B-W4A8 (W4A8)' },
+            { value: 'ai-toolkit/Qwen4-35B-A3B/text_encoders/qwen4_35b_a3b_w4a8.safetensors', label: 'ai-toolkit/Qwen4-35B-A3B (W4A8)' },
         ],
         captionPrompts: {
             'General (image)': defaultImageCaptionPrompt,
