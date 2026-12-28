@@ -98,7 +98,7 @@ class Qwen38LLM(BaseModel):
         self.max_new_tokens = int(kw.get("max_new_tokens", 512))
         self.mtp_depth = int(kw.get("mtp_depth", 3))
         self.mtp_draft_vocab = int(kw.get("mtp_draft_vocab", DEFAULT_DRAFT_VOCAB))
-        self.cuda_graph = bool(kw.get("cuda_graph", True))
+        self.cuda_graph = bool(kw.get("cuda_graph", True)) and self.device_torch.type == "cuda"
         self.vision_bf16 = bool(kw.get("vision_bf16", True))
         self.loss_chunk = int(kw.get("loss_chunk", 512))
         self.debug = bool(kw.get("debug", False))
@@ -373,7 +373,7 @@ class Qwen38LLM(BaseModel):
         if self.debug:
             print_acc(
                 f"{self.arch}: seq {ids.shape[0]} target {ids.shape[0] - start} ce {ce.item():.4f} "
-                f"peak {torch.cuda.max_memory_allocated() / 1e9:.1f} GB"
+                f"peak {torch.cuda.max_memory_allocated() / 1e9 if torch.cuda.is_available() else 0.0:.1f} GB"
             )
         self.additional_loss_logs = {"loss/ce": ce.detach().float().item()}
         return ce

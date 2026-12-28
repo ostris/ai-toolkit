@@ -32,6 +32,7 @@ export default function useGPUInfo(gpuIds: null | number[] = null, reloadInterva
   return {
     gpuList,
     isGPUInfoLoaded,
+    isMac: gpu?.isMac ?? false,
     status,
     // The stream is always live; nothing to refresh manually.
     refreshGpuInfo: async () => {},

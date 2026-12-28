@@ -137,6 +137,9 @@ class Qwen25OmniCaptioner(BaseCaptioner):
         Qwen3OmniCaptioner). Eager HF decode on the 7B thinker is launch-bound."""
         if not self.caption_config.compile:
             return
+        if self.device_torch.type != "cuda":
+            print(f"[AITK] Compiled decode requires CUDA (device is {self.device_torch}); skipping.")
+            return
         if self.caption_config.low_vram:
             print("[AITK] low_vram is on; skipping compiled decode.")
             return

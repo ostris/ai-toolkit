@@ -256,6 +256,21 @@ def run_perturbed_blocks_eager(blocks):
         block._perturbed_eager = True
 
 
+def _disable_double_precision_rope_if_mps(
+    device: torch.device, *modules: torch.nn.Module
+):
+    """MPS does not support float64; diffusers LTX-2 RoPE modules default to
+    double_precision=True (float64 linspace), which raises TypeError on MPS."""
+    if torch.device(device).type != "mps":
+        return
+    for root in modules:
+        if root is None:
+            continue
+        for module in root.modules():
+            if getattr(module, "double_precision", False):
+                module.double_precision = False
+
+
 class LTX2Model(BaseModel):
     arch = "ltx2"
     ltx_version = "2.0"
@@ -527,6 +542,8 @@ class LTX2Model(BaseModel):
             vocoder = vocoder_cls.load_model(base_model_path, dtype=dtype)
 
         self.noise_scheduler = LTX2Model.get_train_scheduler()
+
+        _disable_double_precision_rope_if_mps(self.device_torch, transformer, connectors)
 
         self.print_and_status_update("Making pipe")
 
@@ -1451,6 +1468,8 @@ class LTX25Model(LTX2Model):
         flush()
 
         self.noise_scheduler = LTX2Model.get_train_scheduler()
+
+        _disable_double_precision_rope_if_mps(self.device_torch, transformer, connectors)
 
         self.print_and_status_update("Making pipe")
         pipe: LTX2Pipeline = LTX2Pipeline(

@@ -246,11 +246,14 @@ const startAndWatchJob = (job: Job) => {
 
     const additionalEnv: any = {
       AITK_JOB_ID: jobID,
-      CUDA_DEVICE_ORDER: 'PCI_BUS_ID',
-      CUDA_VISIBLE_DEVICES: `${job.gpu_ids}`,
       IS_AI_TOOLKIT_UI: '1',
       PYTHONUNBUFFERED: '1', // write Python output immediately so it is not lost on a crash
     };
+
+    if (job.gpu_ids !== 'mps') {
+      additionalEnv.CUDA_DEVICE_ORDER = 'PCI_BUS_ID';
+      additionalEnv.CUDA_VISIBLE_DEVICES = `${job.gpu_ids}`;
+    }
 
     // HF_TOKEN
     const hfToken = await getHFToken();

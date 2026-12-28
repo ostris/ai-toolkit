@@ -403,7 +403,7 @@ class Qwen25OmniLLM(BaseModel):
         if self.debug:
             print_acc(
                 f"qwen25_omni: seq {ids.shape[0]} target {ids.shape[0] - start} ce {ce.item():.4f} "
-                f"peak {torch.cuda.max_memory_allocated() / 1e9:.1f} GB"
+                f"peak {torch.cuda.max_memory_allocated() / 1e9 if torch.cuda.is_available() else 0.0:.1f} GB"
             )
         self.additional_loss_logs = {"loss/ce": ce.detach().float().item()}
         return ce
