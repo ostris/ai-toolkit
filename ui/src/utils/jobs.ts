@@ -105,16 +105,27 @@ export const getJobConfig = (job: Job) => {
 export const getAvaliableJobActions = (job: Job) => {
   const jobConfig = getJobConfig(job);
   const isStopping = job.stop && job.status === 'running';
-  const canDelete = ['queued', 'completed', 'stopped', 'error'].includes(job.status) && !isStopping;
-  let canEdit = ['queued', 'completed', 'stopped', 'error'].includes(job.status) && !isStopping;
+  const canDelete = ['queued', 'completed', 'stopped', 'error', 'failed'].includes(job.status) && !isStopping;
+  let canEdit = ['queued', 'completed', 'stopped', 'error', 'failed'].includes(job.status) && !isStopping;
   const canRemoveFromQueue = job.status === 'queued';
   const canStop = job.status === 'running' && !isStopping;
-  let canStart = ['stopped', 'error'].includes(job.status) && !isStopping;
+  let canStart = ['stopped', 'error', 'failed'].includes(job.status) && !isStopping;
   // can resume if more steps were added
   if (job.status === 'completed' && (jobConfig.config.process[0].train?.steps || 0) > job.step && !isStopping) {
     canStart = true;
   }
   return { canDelete, canEdit, canStop, canStart, canRemoveFromQueue };
+};
+
+export const isJobUnfinished = (job: Job) => {
+  if (job.job_type === 'inference') return false;
+  if (['running', 'queued', 'stopping'].includes(job.status)) return false;
+  if (['stopped', 'error', 'failed'].includes(job.status)) return true;
+  if (job.status === 'completed') {
+    const totalSteps = getTotalSteps(job);
+    return totalSteps > 0 && job.step < totalSteps;
+  }
+  return false;
 };
 
 export const getNumberOfSamples = (job: Job) => {
