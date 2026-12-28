@@ -1342,6 +1342,21 @@ export default function SimpleJob({
                       />
                     </div>
                     <div>
+                      {disableSections.includes('trigger_word') ? null : (
+                        <TextInput
+                          label="Trigger Word"
+                          className="pb-2"
+                          docKey="datasets.trigger_word"
+                          value={dataset.trigger_word || ''}
+                          onChange={value =>
+                            setJobConfig(
+                              value.trim() === '' ? undefined : value,
+                              `config.process[0].datasets[${i}].trigger_word`,
+                            )
+                          }
+                          placeholder={jobConfig.config.process[0].trigger_word || ''}
+                        />
+                      )}
                       <TextInput
                         label="Default Caption"
                         value={dataset.default_caption}

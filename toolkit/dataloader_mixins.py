@@ -447,6 +447,11 @@ class CaptionProcessingDTOMixin:
             self.extra_values: List[float] = dataset_config.extra_values
             self.trigger_word = dataset_config.trigger_word
 
+    @property
+    def add_trigger_if_missing(self: 'FileItemDTO') -> bool:
+        # reg items only get a trigger word set on their own dataset, never the global one
+        return not self.is_reg or self.dataset_config.has_own_trigger_word
+
     # todo allow for loading from sd-scripts style dict
     def load_caption(self: 'FileItemDTO', caption_dict: Union[dict, None]=None):
         if self.raw_caption is not None:
@@ -522,8 +527,8 @@ class CaptionProcessingDTOMixin:
         if trigger is None and self.trigger_word is not None:
             trigger = self.trigger_word
         
-        if trigger is not None and not self.is_reg:
-            # add if not present if not regularization
+        if trigger is not None and self.add_trigger_if_missing:
+            # add if not present
             add_if_not_present = True
             
         if short_caption:
@@ -2430,8 +2435,8 @@ class TextEmbeddingFileItemDTOMixin:
 
     def get_dropout_caption(self: 'FileItemDTO'):
         # when encoding live, dropped captions still get the trigger word injected
-        # downstream (add_if_not_present when not a reg image), so match that here
-        if self.trigger_word is not None and not self.is_reg:
+        # downstream (add_trigger_if_missing), so match that here
+        if self.trigger_word is not None and self.add_trigger_if_missing:
             return inject_trigger_into_prompt('', trigger=self.trigger_word, add_if_not_present=True)
         return ''
 

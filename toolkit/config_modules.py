@@ -937,6 +937,8 @@ class DatasetConfig:
         self.default_caption: str = kwargs.get('default_caption', None)
         # trigger word for just this dataset
         self.trigger_word: str = kwargs.get('trigger_word', None)
+        # stays False when the trainer later copies the global trigger word in
+        self.has_own_trigger_word: bool = bool(self.trigger_word)
         # set automatically from the train config when diff output preservation is enabled.
         # the dataset trigger word is replaced with the class in the caption for DOP embeddings
         self.diff_output_preservation: bool = kwargs.get('diff_output_preservation', False)
