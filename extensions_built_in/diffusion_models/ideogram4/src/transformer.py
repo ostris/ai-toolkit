@@ -4,6 +4,10 @@ Ported from the reference ``modeling_ideogram4.py`` for ai-toolkit. The
 transformer consumes Qwen3-VL hidden states and flow-matching noise tokens
 (packed into a single sequence) and produces velocity predictions on the image
 latent tokens.
+
+Ideogram 4.6 is the same backbone plus a reference-image input path
+(``ref_latent_proj`` + ``reference_latent_indicator``); it is built when
+``config.ref_in_channels`` is non-zero.
 """
 
 from __future__ import annotations
@@ -33,6 +37,8 @@ ATTENTION_BACKENDS = ("native", "flash")
 SEQUENCE_PADDING_INDICATOR = -1
 OUTPUT_IMAGE_INDICATOR = 2
 LLM_TOKEN_INDICATOR = 3
+# Ideogram 4.6: clean reference image latent tokens.
+INPUT_IMAGE_LATENT_INDICATOR = 5
 
 # Image grid coordinates start at this offset so they never collide with text
 # token indices (text positions start at 0 and never exceed max_text_tokens).
@@ -52,6 +58,10 @@ class Ideogram4Config:
 
     # Latent dimension after patchification: ae_channels (32) * patch_size**2 (4) = 128.
     in_channels: int = 128
+
+    # Ideogram 4.6 reference tokens: ae_channels (32) * reference patch**2 (16) = 512.
+    # 0 = no reference path (Ideogram 4).
+    ref_in_channels: int = 0
 
     # Hidden size of Qwen3-VL-8B-Instruct multiplied by the number of extracted layers.
     # Qwen3-VL hidden size = 4096
@@ -365,11 +375,62 @@ class Ideogram4Transformer2DModel(nn.Module, OstrisModelMixin):
         return ["layers"]
 
     def get_offload_ignore_modules(self):
-        return [
+        modules = [
             self.rotary_emb.inv_freq,
             self.input_proj,
             self.llm_cond_proj,
         ]
+        if self.ref_latent_proj is not None:
+            modules.append(self.ref_latent_proj)
+        return modules
+
+    @classmethod
+    def convert_state_dict_on_load(cls, state_dict):
+        """Diffusers-layout checkpoints split the attention projections into
+        ``to_q``/``to_k``/``to_v`` and name the output ``to_out.0``; this module
+        fuses them as ``qkv`` (row order q, k, v) and ``o``."""
+        if not any(k.endswith(".attention.to_q.weight") for k in state_dict):
+            return state_dict
+        out = {}
+        for key, value in state_dict.items():
+            if key.endswith(".attention.to_q.weight"):
+                base = key[: -len("to_q.weight")]
+                out[base + "qkv.weight"] = torch.cat(
+                    [
+                        value,
+                        state_dict[base + "to_k.weight"],
+                        state_dict[base + "to_v.weight"],
+                    ],
+                    dim=0,
+                )
+            elif key.endswith((".attention.to_k.weight", ".attention.to_v.weight")):
+                continue
+            elif key.endswith(".attention.to_out.0.weight"):
+                out[key[: -len("to_out.0.weight")] + "o.weight"] = value
+            else:
+                out[key] = value
+        return out
+
+    @classmethod
+    def aitk_config_from_state_dict(cls, state_dict):
+        """Size the model from the checkpoint: depth, widths and whether the
+        Ideogram 4.6 reference path is present."""
+        layers = {
+            int(k.split(".")[1]) for k in state_dict if k.startswith("layers.")
+        }
+        emb_dim, in_channels = state_dict["input_proj.weight"].shape
+        head_dim = state_dict["layers.0.attention.norm_q.weight"].shape[0]
+        ref_proj = state_dict.get("ref_latent_proj.weight")
+        return Ideogram4Config(
+            emb_dim=emb_dim,
+            num_layers=len(layers),
+            num_heads=emb_dim // head_dim,
+            intermediate_size=state_dict["layers.0.feed_forward.w1.weight"].shape[0],
+            adanln_dim=state_dict["adaln_proj.weight"].shape[0],
+            in_channels=in_channels,
+            ref_in_channels=0 if ref_proj is None else ref_proj.shape[1],
+            llm_features_dim=state_dict["llm_cond_proj.weight"].shape[1],
+        )
 
     def __init__(self, config: Ideogram4Config) -> None:
         super().__init__()
@@ -388,6 +449,14 @@ class Ideogram4Transformer2DModel(nn.Module, OstrisModelMixin):
         self.adaln_proj = nn.Linear(config.emb_dim, config.adanln_dim, bias=True)
 
         self.embed_image_indicator = nn.Embedding(2, config.emb_dim)
+
+        self.ref_latent_proj = None
+        self.reference_latent_indicator = None
+        if config.ref_in_channels > 0:
+            self.ref_latent_proj = nn.Linear(
+                config.ref_in_channels, config.emb_dim, bias=True
+            )
+            self.reference_latent_indicator = nn.Embedding(2, config.emb_dim)
 
         self.rotary_emb = Ideogram4MRoPE(
             head_dim=head_dim,
@@ -461,6 +530,7 @@ class Ideogram4Transformer2DModel(nn.Module, OstrisModelMixin):
         position_ids: torch.Tensor,
         segment_ids: torch.Tensor,
         indicator: torch.Tensor,
+        ref_latents: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Velocity prediction.
 
@@ -470,7 +540,10 @@ class Ideogram4Transformer2DModel(nn.Module, OstrisModelMixin):
           t: (B,) or (B, L) flow-matching time in [0, 1].
           position_ids: (B, L, 3) (t, h, w) positions for MRoPE.
           segment_ids: (B, L) sample id within a packed batch.
-          indicator: (B, L) per-token role: LLM_TOKEN_INDICATOR or OUTPUT_IMAGE_INDICATOR.
+          indicator: (B, L) per-token role: LLM_TOKEN_INDICATOR, OUTPUT_IMAGE_INDICATOR
+            or (Ideogram 4.6) INPUT_IMAGE_LATENT_INDICATOR.
+          ref_latents: (B, L, ref_in_channels) clean reference image latents, Ideogram
+            4.6 only. None runs without references.
 
         Returns:
           (B, L, in_channels) velocity prediction in float32. Only the positions
@@ -511,6 +584,15 @@ class Ideogram4Transformer2DModel(nn.Module, OstrisModelMixin):
             (indicator == OUTPUT_IMAGE_INDICATOR).to(torch.long)
         )
         h = h + image_indicator_embedding
+
+        if self.ref_latent_proj is not None:
+            is_ref = indicator == INPUT_IMAGE_LATENT_INDICATOR
+            if ref_latents is not None:
+                ref_mask = is_ref.to(h.dtype).unsqueeze(-1)
+                ref_latents = ref_latents.to(param_dtype) * ref_mask
+                h = h + self.ref_latent_proj(ref_latents) * ref_mask
+            # added at every position (index 0 off the reference tokens)
+            h = h + self.reference_latent_indicator(is_ref.to(torch.long))
 
         cos, sin = self.rotary_emb(position_ids)
         cos = cos.to(h.dtype)

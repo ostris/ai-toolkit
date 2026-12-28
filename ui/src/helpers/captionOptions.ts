@@ -1,7 +1,7 @@
 import { CloudLora, GroupedSelectOption, SelectOption } from "@/types";
 
-type CaptionGroup = 'image' | 'music' | 'video' | 'image/video/sound';
-type AdditionalSections = 'caption.model_name_or_path2' | 'caption.caption_prompt' | 'caption.max_res' | 'caption.max_new_tokens' | 'caption.fixed_caption' | 'caption.caption_format' | 'caption.extract_vocals_before_transcribe' | 'caption.keep_timestamps' | 'caption.thinking' | 'caption.batch_size' | 'caption.layer_offloading';
+type CaptionGroup = 'image' | 'music' | 'video' | 'image/video' | 'image/video/sound';
+type AdditionalSections = 'caption.model_name_or_path2' | 'caption.caption_prompt' | 'caption.max_res' | 'caption.max_new_tokens' | 'caption.fixed_caption' | 'caption.caption_format' | 'caption.extract_vocals_before_transcribe' | 'caption.keep_timestamps' | 'caption.thinking' | 'caption.batch_size' | 'caption.layer_offloading' | 'caption.mtp' | 'caption.cuda_graph' | 'caption.vision_bf16' | 'caption.video_fps' | 'caption.system_prompt' | 'caption.caption_grounding';
 
 export interface CaptionOption {
     name: string;
@@ -11,6 +11,12 @@ export interface CaptionOption {
     minNewTokens?: number;
     // captioner can run LoRAs on its model (applied as sidechains, never merged)
     supportsLoras?: boolean;
+    // compile is a no-op for this captioner (its decode is already CUDA-graphed)
+    noCompile?: boolean;
+    // draft depths this captioner offers instead of the shared mtpDepthOptions
+    mtpDepthOptions?: SelectOption[];
+    // label of the Recaption checkbox when the captioner writes something other than captions
+    recaptionLabel?: string;
     // LoRAs published for this model, offered in the LoRA browser alongside
     // local files. Paths are 'org/repo/path_to/file.safetensors'; the captioner
     // searches the models folder for the file before downloading it to loras/.
@@ -26,13 +32,15 @@ export interface CaptionOption {
 
 const defaultNameOrPath = '';
 
+export const defaultQtype = 'convrot8';
+
 const extensionsAudio = ['mp3', 'wav', 'flac', 'ogg'];
 const extensionsImage = ['jpg', 'jpeg', 'png', 'bmp', 'webp'];
 const extensionsVideo = ['mp4', 'mov', 'webm', 'mkv', 'avi'];
 
 const defaultExtensions = [...extensionsImage];
 
-const defaultImageCaptionPrompt = "Caption this image as if you were going to try to generate it with an image generator. Be thurough and describe everything in the image. Be decisive by stating things as they are. Do not say things like \"It appears that\" Or \"possibly\". Start out with things like \"A person on the beach\" or \"A black dragon\". No preamble. Just get to the point.";
+const defaultImageCaptionPrompt = "Caption this image as if you were going to try to generate it with an image generator. Be thorough and describe everything in the image. Be decisive by stating things as they are. Do not say things like \"It appears that\" Or \"possibly\". Start out with things like \"A person on the beach\" or \"A black dragon\". No preamble. Just get to the point.";
 
 const defaultVideoCaptionPrompt = "Caption this video as if you were going to try to generate it with a video generator. Describe the visual content, how it moves and changes over time, and the camera work. Also describe the audio, including any speech, music, or sound effects, and transcribe spoken dialogue verbatim in quotes. Be decisive by stating things as they are. Do not say things like \"It appears that\" Or \"possibly\". No preamble. Just get to the point.";
 
@@ -95,6 +103,14 @@ const mossMusicTagsPrompt = "Describe this music as a single line of comma-separ
 // Users can tweak this for dataset-specific guidance without altering the fixed
 // output contract, element/background rules, or bbox format.
 const defaultIdeogramCaptionPrompt = "Describe only what is actually visible in the image — never invent, add, or infer content that is not present. Identify the medium (photograph, illustration, 3D render, or graphic design) and name any recognizable people, brands, characters, or landmarks. Be decisive and specific: commit to one concrete value per attribute (one color, one material, one pose) and avoid hedging. Transcribe every piece of legible text verbatim.";
+
+// tokens the DFlash drafter proposes per step
+const dflashDepthOptions: SelectOption[] = [
+    { value: '3', label: '3' },
+    { value: '5', label: '5' },
+    { value: '7', label: '7 (default)' },
+    { value: '15', label: '15' },
+];
 
 export const captionerTypes: CaptionOption[] = [
     {
@@ -248,6 +264,227 @@ export const captionerTypes: CaptionOption[] = [
         ],
     },
     {
+        name: 'Qwen35Captioner',
+        label: 'Qwen3.5',
+        group: 'image/video',
+        supportsLoras: true,
+        noCompile: true,
+        defaults: {
+            'config.process[0].caption.loras': [[], undefined],
+            'config.process[0].caption.model_name_or_path': ['Comfy-Org/Qwen3.5/text_encoders/qwen3.5_9b_int8_convrot.safetensors', defaultNameOrPath],
+            'config.process[0].caption.extensions': [[...extensionsVideo, ...extensionsImage], defaultExtensions],
+            'config.process[0].caption.caption_prompt': [defaultImageCaptionPrompt, undefined],
+            'config.process[0].caption.max_res': [1024, undefined],
+            'config.process[0].caption.max_new_tokens': [512, undefined],
+            'config.process[0].caption.mtp': [true, undefined],
+            'config.process[0].caption.mtp_depth': [3, undefined],
+            'config.process[0].caption.cuda_graph': [true, undefined],
+            'config.process[0].caption.vision_bf16': [true, undefined],
+            'config.process[0].caption.video_fps': [2, undefined],
+            'config.process[0].caption.thinking': [false, undefined],
+            'config.process[0].caption.caption_grounding': [false, undefined],
+            'config.process[0].caption.use_existing_caption': [false, undefined],
+            // the int8 / W4A8 ComfyUI files keep their layers; the bf16 files are quantized to this on load
+            'config.process[0].caption.quantize': [true, true],
+            'config.process[0].caption.qtype': ['convrot8', defaultQtype],
+            'config.process[0].caption.compile': [false, false],
+        },
+        name_or_path_options: [
+            { value: 'Comfy-Org/Qwen3.5/text_encoders/qwen3.5_9b_int8_convrot.safetensors', label: 'Qwen3.5 9B (int8 convrot)' },
+            { value: 'Comfy-Org/Qwen3.5/text_encoders/qwen3.5_9b_w4a8_gptq.safetensors', label: 'Qwen3.5 9B (W4A8)' },
+            { value: 'Comfy-Org/Qwen3.5/text_encoders/qwen3.5_9b_bf16.safetensors', label: 'Qwen3.5 9B (bf16)' },
+            { value: 'Comfy-Org/Qwen3.5/text_encoders/qwen3.5_4b_bf16.safetensors', label: 'Qwen3.5 4B (bf16)' },
+            { value: 'Comfy-Org/Qwen3.5/text_encoders/qwen3.5_2b_bf16.safetensors', label: 'Qwen3.5 2B (bf16)' },
+        ],
+        captionPrompts: {
+            'General (image)': defaultImageCaptionPrompt,
+            'General (video)': defaultVideoCaptionPrompt,
+            'MiniMax H4 T2V': minimaxT2VCaptionPrompt,
+            'MiniMax H4 Image': minimaxImageCaptionPrompt,
+        },
+        additionalSections: [
+            'caption.caption_prompt',
+            'caption.system_prompt',
+            'caption.max_res',
+            'caption.max_new_tokens',
+            'caption.video_fps',
+            'caption.thinking',
+            'caption.caption_grounding',
+            'caption.mtp',
+            'caption.cuda_graph',
+            'caption.vision_bf16',
+        ],
+    },
+    {
+        // grounds the captions a dataset already has; a custom path can be any Qwen3.5 / Qwen3.8 trained for it
+        name: 'CaptionGrounding',
+        label: 'Caption Grounding',
+        group: 'image',
+        supportsLoras: true,
+        noCompile: true,
+        recaptionLabel: 'Ground Again',
+        defaults: {
+            'config.process[0].caption.loras': [[], undefined],
+            'config.process[0].caption.model_name_or_path': ['ostris/caption_grounding_2B/ostris_caption_grounding_2B.safetensors', defaultNameOrPath],
+            'config.process[0].caption.extensions': [extensionsImage, defaultExtensions],
+            // a 4.5 GB bf16 file: runs as trained unless a quantization is picked
+            'config.process[0].caption.quantize': [false, true],
+            'config.process[0].caption.qtype': ['convrot8', defaultQtype],
+            'config.process[0].caption.compile': [false, false],
+            // images decoded together: one decode step costs about the same for 16 as for 1
+            'config.process[0].caption.batch_size': [16, undefined],
+        },
+        name_or_path_options: [
+            { value: 'ostris/caption_grounding_2B/ostris_caption_grounding_2B.safetensors', label: 'Ostris Caption Grounding 2B' },
+        ],
+        additionalSections: ['caption.batch_size'],
+    },
+    {
+        name: 'Qwen38Captioner',
+        label: 'Qwen3.8 27B',
+        group: 'image/video',
+        supportsLoras: true,
+        noCompile: true,
+        defaults: {
+            'config.process[0].caption.loras': [[], undefined],
+            'config.process[0].caption.model_name_or_path': ['Comfy-Org/Qwen3.8-27B/text_encoders/qwen3.8_27b_w4a8.safetensors', defaultNameOrPath],
+            'config.process[0].caption.extensions': [[...extensionsVideo, ...extensionsImage], defaultExtensions],
+            'config.process[0].caption.caption_prompt': [defaultImageCaptionPrompt, undefined],
+            'config.process[0].caption.max_res': [1024, undefined],
+            'config.process[0].caption.max_new_tokens': [512, undefined],
+            'config.process[0].caption.mtp': [true, undefined],
+            'config.process[0].caption.mtp_depth': [3, undefined],
+            'config.process[0].caption.cuda_graph': [true, undefined],
+            'config.process[0].caption.vision_bf16': [true, undefined],
+            'config.process[0].caption.video_fps': [2, undefined],
+            'config.process[0].caption.thinking': [false, undefined],
+            'config.process[0].caption.caption_grounding': [false, undefined],
+            'config.process[0].caption.use_existing_caption': [false, undefined],
+            // the ComfyUI file is already W4A8; quantize only applies to the HF repo
+            'config.process[0].caption.quantize': [true, true],
+            'config.process[0].caption.qtype': ['convrotw4a8', defaultQtype],
+            'config.process[0].caption.compile': [false, false],
+        },
+        name_or_path_options: [
+            { value: 'Comfy-Org/Qwen3.8-27B/text_encoders/qwen3.8_27b_w4a8.safetensors', label: 'Comfy-Org/Qwen3.8-27B (W4A8)' },
+            { value: 'Qwen/Qwen3.8-27B', label: 'Qwen/Qwen3.8-27B (bf16, quantized on load)' },
+        ],
+        captionPrompts: {
+            'General (image)': defaultImageCaptionPrompt,
+            'General (video)': defaultVideoCaptionPrompt,
+            'MiniMax H4 T2V': minimaxT2VCaptionPrompt,
+            'MiniMax H4 Image': minimaxImageCaptionPrompt,
+        },
+        additionalSections: [
+            'caption.caption_prompt',
+            'caption.system_prompt',
+            'caption.max_res',
+            'caption.max_new_tokens',
+            'caption.video_fps',
+            'caption.thinking',
+            'caption.caption_grounding',
+            'caption.mtp',
+            'caption.cuda_graph',
+            'caption.vision_bf16',
+        ],
+    },
+    {
+        name: 'Qwen4Captioner',
+        label: 'Qwen4 35B-A3B',
+        group: 'image/video',
+        supportsLoras: true,
+        noCompile: true,
+        defaults: {
+            'config.process[0].caption.loras': [[], undefined],
+            'config.process[0].caption.model_name_or_path': ['ai-toolkit/Qwen4-35B-A3B/text_encoders/qwen4_35b_a3b_w4a8.safetensors', defaultNameOrPath],
+            'config.process[0].caption.extensions': [[...extensionsVideo, ...extensionsImage], defaultExtensions],
+            'config.process[0].caption.caption_prompt': [defaultImageCaptionPrompt, undefined],
+            'config.process[0].caption.max_res': [1024, undefined],
+            'config.process[0].caption.max_new_tokens': [512, undefined],
+            'config.process[0].caption.mtp': [true, undefined],
+            'config.process[0].caption.mtp_depth': [2, undefined],
+            'config.process[0].caption.cuda_graph': [true, undefined],
+            'config.process[0].caption.video_fps': [2, undefined],
+            'config.process[0].caption.thinking': [false, undefined],
+            'config.process[0].caption.caption_grounding': [false, undefined],
+            'config.process[0].caption.use_existing_caption': [false, undefined],
+            // the file is already W4A8
+            'config.process[0].caption.quantize': [true, true],
+            'config.process[0].caption.qtype': ['convrotw4a8', defaultQtype],
+            'config.process[0].caption.compile': [false, false],
+        },
+        name_or_path_options: [
+            { value: 'ai-toolkit/Qwen4-35B-A3B/text_encoders/qwen4_35b_a3b_w4a8.safetensors', label: 'ai-toolkit/Qwen4-35B-A3B (W4A8)' },
+        ],
+        captionPrompts: {
+            'General (image)': defaultImageCaptionPrompt,
+            'General (video)': defaultVideoCaptionPrompt,
+            'MiniMax H4 T2V': minimaxT2VCaptionPrompt,
+            'MiniMax H4 Image': minimaxImageCaptionPrompt,
+        },
+        additionalSections: [
+            'caption.caption_prompt',
+            'caption.system_prompt',
+            'caption.max_res',
+            'caption.max_new_tokens',
+            'caption.video_fps',
+            'caption.thinking',
+            'caption.caption_grounding',
+            'caption.mtp',
+            'caption.cuda_graph',
+        ],
+    },
+    {
+        name: 'MuseGlimmerCaptioner',
+        label: 'Muse Glimmer 1.5 30B',
+        group: 'image/video',
+        supportsLoras: true,
+        noCompile: true,
+        mtpDepthOptions: dflashDepthOptions,
+        defaults: {
+            'config.process[0].caption.loras': [[], undefined],
+            'config.process[0].caption.model_name_or_path': ['ai-toolkit/Muse-Glimmer-1.5-30B/text_encoders/muse_glimmer_1.5_30b_w4a8.safetensors', defaultNameOrPath],
+            'config.process[0].caption.extensions': [[...extensionsVideo, ...extensionsImage], defaultExtensions],
+            'config.process[0].caption.caption_prompt': [defaultImageCaptionPrompt, undefined],
+            'config.process[0].caption.max_res': [1024, undefined],
+            'config.process[0].caption.max_new_tokens': [512, undefined],
+            'config.process[0].caption.mtp': [true, undefined],
+            'config.process[0].caption.mtp_depth': [7, undefined],
+            'config.process[0].caption.cuda_graph': [true, undefined],
+            'config.process[0].caption.vision_bf16': [true, undefined],
+            'config.process[0].caption.video_fps': [2, undefined],
+            'config.process[0].caption.thinking': [false, undefined],
+            'config.process[0].caption.caption_grounding': [false, undefined],
+            'config.process[0].caption.use_existing_caption': [false, undefined],
+            // the single file is already W4A8; quantize only applies to the HF repo
+            'config.process[0].caption.quantize': [true, true],
+            'config.process[0].caption.qtype': ['convrotw4a8', defaultQtype],
+            'config.process[0].caption.compile': [false, false],
+        },
+        name_or_path_options: [
+            { value: 'ai-toolkit/Muse-Glimmer-1.5-30B/text_encoders/muse_glimmer_1.5_30b_w4a8.safetensors', label: 'ai-toolkit/Muse-Glimmer-1.5-30B (W4A8)' },
+            { value: 'meta-models/Muse-Glimmer-1.5-30B', label: 'meta-models/Muse-Glimmer-1.5-30B (bf16, quantized on load, no drafter)' },
+        ],
+        captionPrompts: {
+            'General (image)': defaultImageCaptionPrompt,
+            'General (video)': defaultVideoCaptionPrompt,
+            'MiniMax H4 T2V': minimaxT2VCaptionPrompt,
+            'MiniMax H4 Image': minimaxImageCaptionPrompt,
+        },
+        additionalSections: [
+            'caption.caption_prompt',
+            'caption.system_prompt',
+            'caption.max_res',
+            'caption.max_new_tokens',
+            'caption.video_fps',
+            'caption.thinking',
+            'caption.caption_grounding',
+            'caption.mtp',
+            'caption.cuda_graph',
+            'caption.vision_bf16',
+        ],
+    },
+    {
         name: 'Ideogram4Captioner',
         label: 'Ideogram 4 Captioner',
         group: 'image',
@@ -310,6 +547,7 @@ export const quantizationOptions: SelectOption[] = [
     { value: 'uint4', label: '4 bit' },
     { value: 'uint3', label: '3 bit' },
     { value: 'uint2', label: '2 bit' },
+    { value: 'convrotw4a8', label: '4bit convrot W4A8 (int4 weights, int8 activations)' },
 ];
 
 // AceStepCaptioner output layouts (caption.caption_format)
@@ -347,4 +585,17 @@ export const maxNewTokensOptions: SelectOption[] = [
     { value: '8192', label: '8192' },
 ];
 
-export const defaultQtype = 'convrot8';
+export const videoFpsOptions: SelectOption[] = [
+    { value: '1', label: '1' },
+    { value: '2', label: '2 (default)' },
+    { value: '4', label: '4' },
+    { value: '8', label: '8' },
+];
+
+export const mtpDepthOptions: SelectOption[] = [
+    { value: '1', label: '1' },
+    { value: '2', label: '2' },
+    { value: '3', label: '3 (default)' },
+    { value: '4', label: '4' },
+    { value: '5', label: '5' },
+];

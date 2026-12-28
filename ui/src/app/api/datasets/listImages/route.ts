@@ -73,7 +73,12 @@ export async function POST(request: Request) {
  * @param dir Directory to search
  * @returns Array of absolute paths to image files
  */
-async function findImagesRecursively(dir: string): Promise<string[]> {
+async function findImagesRecursively(dir: string, visited: Set<string> = new Set()): Promise<string[]> {
+  // realpath guard so symlink cycles can't recurse forever
+  const real = await fs.promises.realpath(dir).catch(() => dir);
+  if (visited.has(real)) return [];
+  visited.add(real);
+
   const imageExtensions = ['.png', '.jpg', '.jpeg', '.webp', '.mp4', '.avi', '.mov', '.mkv', '.wmv', '.m4v', '.flv', '.mp3', '.wav', '.flac', '.ogg'];
   let results: string[] = [];
 
@@ -87,10 +92,19 @@ async function findImagesRecursively(dir: string): Promise<string[]> {
     if (name.startsWith('.')) continue;
     const itemPath = path.join(dir, name);
 
-    if (entry.isDirectory()) {
+    let isDir = entry.isDirectory();
+    let isFile = entry.isFile();
+    if (entry.isSymbolicLink()) {
+      // follow symlinks; broken links are skipped
+      const stat = await fs.promises.stat(itemPath).catch(() => null);
+      isDir = !!stat?.isDirectory();
+      isFile = !!stat?.isFile();
+    }
+
+    if (isDir) {
       if (name === '_controls') continue;
       subdirs.push(itemPath);
-    } else if (entry.isFile()) {
+    } else if (isFile) {
       const ext = path.extname(name).toLowerCase();
       if (imageExtensions.includes(ext)) {
         results.push(itemPath);
@@ -99,7 +113,7 @@ async function findImagesRecursively(dir: string): Promise<string[]> {
   }
 
   // Recurse into subdirectories concurrently.
-  const nested = await Promise.all(subdirs.map(subdir => findImagesRecursively(subdir)));
+  const nested = await Promise.all(subdirs.map(subdir => findImagesRecursively(subdir, visited)));
   for (const list of nested) {
     results = results.concat(list);
   }

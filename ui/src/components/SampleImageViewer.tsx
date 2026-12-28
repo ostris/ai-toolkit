@@ -9,9 +9,11 @@ import { Menu, MenuButton, MenuItem, MenuItems } from '@headlessui/react';
 import { openConfirm } from './ConfirmModal';
 import { apiClient } from '@/utils/api';
 import { isVideo, isAudio, isText, encodeFilePathForUrl } from '@/utils/basic';
+import { withReadKey } from '@/utils/readKey';
 import AudioPlayer from './AudioPlayer';
 import { TransformWrapper, TransformComponent } from 'react-zoom-pan-pinch';
 import BoundingBoxOverlay, { parseBoundingBoxes } from './BoundingBoxOverlay';
+import { groundedEditableBoxes, parseGroundedCaption } from '@/helpers/groundedCaption';
 
 interface Props {
   imgPath: string | null; // current image path
@@ -218,12 +220,20 @@ export default function SampleImageViewer({
 
   // control thumbnails: audio has no image thumb, it gets its waveform art
   const thumbSrc = (p: string) =>
-    isAudio(p) ? `/api/audio/art/${encodeURIComponent(p)}` : `/api/img/${encodeFilePathForUrl(p)}?thumb=1`;
+    isAudio(p)
+      ? withReadKey(`/api/audio/art/${encodeURIComponent(p)}`)
+      : `/api/img/${encodeFilePathForUrl(p, 'thumb=1')}`;
 
-  // The sample's prompt is what generated it; if it's an Ideogram bbox-JSON we can
+  // The sample's prompt is what generated it; if it's an Ideogram bbox-JSON or a grounded caption we can
   // overlay the boxes on the generated image. Only on the main image (not controls).
   const boundingBoxes = useMemo(
-    () => (sampleItem?.prompt ? parseBoundingBoxes(sampleItem.prompt) : null),
+    () => {
+      if (!sampleItem?.prompt) return null;
+      const ideogram = parseBoundingBoxes(sampleItem.prompt);
+      if (ideogram) return ideogram;
+      const grounded = groundedEditableBoxes(parseGroundedCaption(sampleItem.prompt));
+      return grounded.length > 0 ? grounded : null;
+    },
     [sampleItem],
   );
   const canShowBoxes = Boolean(

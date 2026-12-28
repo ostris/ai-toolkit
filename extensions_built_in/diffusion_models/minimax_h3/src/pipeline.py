@@ -4,9 +4,10 @@ Covers t2v (t2va) and first-frame i2v (fl2va), always denoising the joint
 audio stream alongside the video (the packed sequence contains audio rows by
 construction; decoding the audio track is optional).
 
-MiniMax-H3 is guidance-distilled: there is no negative prompt, no CFG and
-exactly one transformer forward per step. ``unconditional_embeds`` and
-``guidance_scale`` are accepted for harness compatibility and ignored.
+MiniMax-H3 is guidance-distilled at ``guidance_scale == 1.0`` (one transformer
+forward per step). When ``guidance_scale != 1.0`` and ``unconditional_embeds``
+are provided, standard classifier-free guidance is applied with a second
+unconditional forward per step.
 
 Scheduler (the released math, not diffusers'):
   - sigma grid: ``linspace(1, 0, steps + 1)`` through the exponential shift
@@ -19,6 +20,7 @@ Scheduler (the released math, not diffusers'):
 """
 
 from typing import Optional
+from toolkit.sample_sigmas import sigmas_with_terminal
 
 import numpy as np
 import torch
@@ -65,12 +67,13 @@ class MiniMaxH3Pipeline:
     def __call__(
         self,
         conditional_embeds,  # AdvancedPromptEmbeds: text_embeds [(L, 5120)], text_token_tags [(L,)]
-        unconditional_embeds=None,  # ignored: MiniMax-H3 is guidance-distilled
+        unconditional_embeds=None,
         height: int = 768,
         width: int = 768,
         num_frames: int = 124,
         num_inference_steps: int = 28,
-        guidance_scale: float = 1.0,  # ignored
+        guidance_scale: float = 1.0,
+        sigmas: Optional[list] = None,
         latents: Optional[torch.Tensor] = None,
         generator: Optional[torch.Generator] = None,
         ctrl_img: Optional[
@@ -99,7 +102,7 @@ class MiniMaxH3Pipeline:
             t_lat = 1
         h_lat = height // 16
         w_lat = width // 16
-        a_lat = packing.audio_latent_num_frames(num_frames)
+        a_lat = model._num_audio_latents(num_frames)
 
         text_embeds, token_tags = trim_caption_tokens(
             conditional_embeds.text_embeds[0],
@@ -138,6 +141,29 @@ class MiniMaxH3Pipeline:
             ref_blocks=ref_blocks,
         )
         num_cond = layout.num_condition_video_rows
+
+        do_cfg = (
+            unconditional_embeds is not None
+            and guidance_scale is not None
+            and float(guidance_scale) != 1.0
+        )
+        if do_cfg:
+            uncond_text_embeds, uncond_token_tags = trim_caption_tokens(
+                unconditional_embeds.text_embeds[0],
+                unconditional_embeds.text_token_tags[0],
+                getattr(model, "max_text_length", None),
+            )
+            uncond_text_embeds = uncond_text_embeds.to(device, dtype)
+            uncond_token_tags = uncond_token_tags.to("cpu", torch.long)
+            uncond_layout = build_packed_sequence(
+                text_token_tags=uncond_token_tags,
+                num_latent_frames=t_lat,
+                latent_height=h_lat,
+                latent_width=w_lat,
+                num_audio_latents=a_lat,
+                keyframe_anchors=anchors,
+                ref_blocks=ref_blocks,
+            )
 
         # --- conditioning rows (draw order: condition noise, video, audio) --
         def encode_condition_image(img: Image.Image) -> torch.Tensor:
@@ -201,14 +227,15 @@ class MiniMaxH3Pipeline:
 
         # --- schedules -----------------------------------------------------
         video_shift = getattr(model, "video_sigma_shift", VIDEO_SIGMA_SHIFT)
-        sigmas_v = build_sigma_schedule(
-            num_inference_steps,
-            video_shift,
-            t1000_ladder=getattr(model, "t1000_sample_ladder", False),
-        ).to(device)
+        if sigmas is not None:
+            sigmas_v = torch.tensor(sigmas_with_terminal(sigmas), dtype=torch.float32).to(device)
+        else:
+            sigmas_v = model.build_sample_sigmas(num_inference_steps).to(device)
         # the audio schedule follows the video grid through the closed-form
         # shift remap so both streams sit at the same underlying position
-        sigmas_a = remap_sigma(sigmas_v, video_shift, AUDIO_SIGMA_SHIFT)
+        sigmas_a = remap_sigma(
+            sigmas_v, video_shift, getattr(model, "audio_sigma_shift", AUDIO_SIGMA_SHIFT)
+        )
 
         position_ids = layout.position_ids[None].to(device)
         tags = layout.token_tags[None].to(device)
@@ -216,7 +243,16 @@ class MiniMaxH3Pipeline:
         audio_indices = layout.audio_indices.to(device)
         text_indices = layout.text_indices.to(device)
 
+        if do_cfg:
+            uncond_position_ids = uncond_layout.position_ids[None].to(device)
+            uncond_tags = uncond_layout.token_tags[None].to(device)
+            uncond_video_indices = uncond_layout.video_indices.to(device)
+            uncond_audio_indices = uncond_layout.audio_indices.to(device)
+            uncond_text_indices = uncond_layout.text_indices.to(device)
+
         # --- denoise loop --------------------------------------------------
+        model._park_vae_for_denoise()
+        model._stage_for_sampling()
         num_steps = sigmas_v.shape[0] - 1
         for i in range(num_steps):
             sv, sv_next = sigmas_v[i], sigmas_v[i + 1]
@@ -225,6 +261,7 @@ class MiniMaxH3Pipeline:
             t_a = 1.0 - float(sa)
 
             row_t = build_row_timesteps(layout, t_v, t_a)[None].to(device)
+            pdd_weights = model._pdd_weights(sv, sv_next)
 
             video_in = video_rows
             if cond_rows is not None:
@@ -245,9 +282,37 @@ class MiniMaxH3Pipeline:
                 text_indices=text_indices,
                 # target-video token grid (patch 1x2x2); consumed only by VSA models
                 vsa_video_grid=(t_lat, h_lat // 2, w_lat // 2),
+                pdd_weights=pdd_weights,
             )
             v_video = video_pred[:, num_cond:].float()
             v_audio = audio_pred[:, layout.num_condition_audio_rows :].float()
+
+            if do_cfg:
+                uncond_row_t = build_row_timesteps(uncond_layout, t_v, t_a)[None].to(
+                    device
+                )
+                uncond_video_pred, uncond_audio_pred = transformer(
+                    hidden_states=video_in.to(dtype),
+                    audio_hidden_states=audio_in.to(dtype),
+                    encoder_hidden_states=uncond_text_embeds[None],
+                    row_timesteps=uncond_row_t,
+                    token_tags=uncond_tags,
+                    position_ids=uncond_position_ids,
+                    video_indices=uncond_video_indices,
+                    audio_indices=uncond_audio_indices,
+                    text_indices=uncond_text_indices,
+                    vsa_video_grid=(t_lat, h_lat // 2, w_lat // 2),
+                    pdd_weights=pdd_weights,
+                )
+                v_video_uncond = uncond_video_pred[
+                    :, uncond_layout.num_condition_video_rows :
+                ].float()
+                v_audio_uncond = uncond_audio_pred[
+                    :, uncond_layout.num_condition_audio_rows :
+                ].float()
+                scale = float(guidance_scale)
+                v_video = v_video_uncond + scale * (v_video - v_video_uncond)
+                v_audio = v_audio_uncond + scale * (v_audio - v_audio_uncond)
 
             denoised_v = video_rows + sv * v_video
             # inference engine preview: the video x0 estimate as (1, C, T, H, W);
@@ -264,6 +329,7 @@ class MiniMaxH3Pipeline:
 
         # --- decode --------------------------------------------------------
         video_latents = unpatchify_video_tokens(video_rows, t_lat, h_lat, w_lat)
+        model._stage_for_decode()
         video = model.decode_latents(video_latents)  # (1, 3, T, H, W) in [-1, 1]
         video = ((video.float().clamp(-1, 1) + 1.0) * 127.5).round().to(torch.uint8)
         video = video[0].permute(1, 2, 3, 0).cpu()  # (T, H, W, C)

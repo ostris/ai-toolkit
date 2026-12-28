@@ -10,8 +10,22 @@ import { apiClient } from '@/utils/api';
 import { isVideo, isAudio, encodeFilePathForUrl } from '@/utils/basic';
 import AudioPlayer from './AudioPlayer';
 import { TransformWrapper, TransformComponent } from 'react-zoom-pan-pinch';
-import { BoundingBoxEditor, parseBoundingBoxes, extractBoxes } from './BoundingBoxOverlay';
+import { BoundingBoxEditor, DrawShape, parseBoundingBoxes, extractBoxes } from './BoundingBoxOverlay';
 import IdeogramCaptionSidebar, { isIdeogramCaption } from './IdeogramCaptionSidebar';
+import GroundedCaptionSidebar from './GroundedCaptionSidebar';
+import {
+  GroundedCaption,
+  addGroundedBox,
+  boxesExt,
+  formatBoxesFile,
+  groundedEditableBoxes,
+  isGroundedCaption,
+  joinCaptionAndBoxes,
+  locateGroundedBox,
+  parseGroundedCaption,
+  removeGroundedBox,
+  serializeGroundedCaption,
+} from '@/helpers/groundedCaption';
 import datasetTemplates from '@/helpers/datasetTemplates';
 
 function safeParse(text: string): any {
@@ -47,12 +61,19 @@ export default function DatasetImageViewer({
   const [showBoxes, setShowBoxes] = useState<boolean>(false);
   const [selectedBoxIndex, setSelectedBoxIndex] = useState<number | null>(null);
   const [isDrawing, setIsDrawing] = useState<boolean>(false);
+  const [drawShape, setDrawShape] = useState<DrawShape>('box');
+  // grounded captions: the words the next drawn box is for
+  const [wordSelection, setWordSelection] = useState<[number, number] | null>(null);
+  // per image: its caption file holds the whole grounded string (from before the
+  // boxes file) and is saved back as that
+  const inlineGroundedRef = useRef<Record<string, boolean>>({});
   const captionRef = useRef<string>('');
   const savedCaptionRef = useRef<string>('');
   const currentImgPathRef = useRef<string | null>(null);
   const captionAbortRef = useRef<AbortController | null>(null);
 
   const isIdeogram = useMemo(() => isIdeogramCaption(caption), [caption]);
+  const isGrounded = useMemo(() => !isIdeogram && isGroundedCaption(caption), [caption, isIdeogram]);
 
   useEffect(() => setMounted(true), []);
 
@@ -60,12 +81,13 @@ export default function DatasetImageViewer({
   useEffect(() => {
     setSelectedBoxIndex(null);
     setIsDrawing(false);
+    setWordSelection(null);
   }, [imgPath]);
 
-  // Default to showing the editable boxes when an Ideogram caption is present.
+  // Default to showing the editable boxes when an Ideogram or grounded caption is present.
   useEffect(() => {
-    setShowBoxes(isIdeogram);
-  }, [isIdeogram, imgPath]);
+    setShowBoxes(isIdeogram || isGrounded);
+  }, [isIdeogram, isGrounded, imgPath]);
 
   // open/close based on external value
   useEffect(() => {
@@ -106,8 +128,13 @@ export default function DatasetImageViewer({
     (path: string, value: string, prevSaved: string) => {
       const trimmed = value.trim();
       if (trimmed === prevSaved.trim()) return;
+      // a grounded caption is two files: the plain caption and its boxes file
+      const grounded = inlineGroundedRef.current[path] ? null : parseGroundedCaption(trimmed);
+      const body = grounded
+        ? { imgPath: path, caption: grounded.caption.trim(), boxes: formatBoxesFile(grounded.masks), ext: captionExt }
+        : { imgPath: path, caption: trimmed, ext: captionExt };
       apiClient
-        .post('/api/img/caption', { imgPath: path, caption: trimmed, ext: captionExt })
+        .post('/api/img/caption', body)
         .then(() => {
           if (currentImgPathRef.current === path) {
             setSavedCaption(trimmed);
@@ -120,6 +147,39 @@ export default function DatasetImageViewer({
     },
     [onCaptionSaved, captionExt],
   );
+
+  // Remove the grounding of the current image: its boxes file is deleted and the
+  // caption file is left with the plain caption.
+  const resetGrounding = useCallback(() => {
+    const grounded = parseGroundedCaption(caption);
+    if (!imgPath || !grounded) return;
+    const path = imgPath;
+    const plain = grounded.caption.trim();
+    openConfirm({
+      title: 'Reset Grounding',
+      message: `Delete the boxes of this caption? The caption text is kept. This action cannot be undone.`,
+      type: 'warning',
+      confirmText: 'Reset',
+      onConfirm: () => {
+        apiClient
+          .post('/api/img/caption', { imgPath: path, caption: plain, removeBoxes: true, ext: captionExt })
+          .then(() => {
+            inlineGroundedRef.current[path] = false;
+            if (currentImgPathRef.current === path) {
+              setCaption(plain);
+              setSavedCaption(plain);
+              setSelectedBoxIndex(null);
+              setIsDrawing(false);
+              setWordSelection(null);
+            }
+            onCaptionSaved?.(path, plain);
+          })
+          .catch(error => {
+            console.error('Error resetting grounding:', error);
+          });
+      },
+    });
+  }, [imgPath, caption, captionExt, onCaptionSaved]);
 
   // Stable handle to the latest saveCaptionForPath so the fetch effect doesn't
   // re-run (and re-fetch, blanking the caption) every time a save changes its
@@ -156,19 +216,20 @@ export default function DatasetImageViewer({
     setCaption('');
     setSavedCaption('');
 
-    apiClient
-      // transformResponse identity: keep the caption as a raw string. Axios's
-      // default parses any JSON-looking body into an object (our bbox captions
-      // are JSON), which would render as "[object Object]".
-      .post(
-        '/api/caption/get',
-        { imgPath, ext: captionExt },
-        { signal: controller.signal, transformResponse: [d => d] },
-      )
-      .then(res => res.data)
-      .then(data => {
+    const fetchText = (ext: string) =>
+      apiClient
+        // transformResponse identity: keep the caption as a raw string. Axios's
+        // default parses any JSON-looking body into an object (our bbox captions
+        // are JSON), which would render as "[object Object]".
+        .post('/api/caption/get', { imgPath, ext }, { signal: controller.signal, transformResponse: [d => d] })
+        .then(res => (typeof res.data === 'string' ? res.data : res.data ? `${res.data}` : ''));
+
+    // the caption file and its boxes file, edited as one grounded caption
+    Promise.all([fetchText(captionExt), fetchText(boxesExt(captionExt))])
+      .then(([captionText, boxesText]) => {
         if (controller.signal.aborted) return;
-        const text = typeof data === 'string' ? data : data ? `${data}` : '';
+        const text = joinCaptionAndBoxes(captionText, boxesText);
+        inlineGroundedRef.current[imgPath] = text === captionText && isGroundedCaption(captionText);
         setCaption(text);
         setSavedCaption(text);
         setIsCaptionLoaded(true);
@@ -259,35 +320,69 @@ export default function DatasetImageViewer({
     [caption],
   );
 
+  // Same for a grounded caption ({caption, masks}); its boxes are [x1, y1, x2, y2]
+  // and elementIndex counts boxes across all masks.
+  const editGrounded = useCallback(
+    (fn: (grounded: GroundedCaption) => any): any => {
+      const grounded = parseGroundedCaption(caption);
+      if (!grounded) return undefined;
+      const result = fn(grounded);
+      setCaption(serializeGroundedCaption(grounded));
+      return result;
+    },
+    [caption],
+  );
+
   const handleBoxChange = useCallback(
-    (elementIndex: number, box: { y1: number; x1: number; y2: number; x2: number }) => {
+    (elementIndex: number, box: { y1: number; x1: number; y2: number; x2: number }, points?: number[]) => {
+      if (isGrounded) {
+        editGrounded(grounded => {
+          const at = locateGroundedBox(grounded, elementIndex);
+          if (at) grounded.masks[at.mask].boxes[at.box] = points ?? [box.x1, box.y1, box.x2, box.y2];
+        });
+        return;
+      }
       editCaption(els => {
         if (els[elementIndex]) els[elementIndex].bbox = [box.y1, box.x1, box.y2, box.x2];
       });
     },
-    [editCaption],
+    [editCaption, editGrounded, isGrounded],
   );
 
   const handleDeleteBox = useCallback(
     (elementIndex: number) => {
-      editCaption(els => {
-        els.splice(elementIndex, 1);
-      });
+      if (isGrounded) {
+        editGrounded(grounded => removeGroundedBox(grounded, elementIndex));
+      } else {
+        editCaption(els => {
+          els.splice(elementIndex, 1);
+        });
+      }
       setSelectedBoxIndex(null);
     },
-    [editCaption],
+    [editCaption, editGrounded, isGrounded],
   );
 
   const handleCreateBox = useCallback(
-    (box: { y1: number; x1: number; y2: number; x2: number }) => {
-      const newIndex = editCaption(els => {
-        els.push({ type: 'obj', bbox: [box.y1, box.x1, box.y2, box.x2], desc: '' });
-        return els.length - 1;
-      });
+    (box: { y1: number; x1: number; y2: number; x2: number }, points?: number[]) => {
+      let newIndex: any = null;
+      if (isGrounded) {
+        // a drawn box or polygon belongs to the words selected in the sidebar
+        if (wordSelection) {
+          newIndex = editGrounded(grounded =>
+            addGroundedBox(grounded, wordSelection[0], wordSelection[1], points ?? [box.x1, box.y1, box.x2, box.y2]),
+          );
+        }
+      } else {
+        newIndex = editCaption(els => {
+          els.push({ type: 'obj', bbox: [box.y1, box.x1, box.y2, box.x2], desc: '' });
+          return els.length - 1;
+        });
+      }
       setSelectedBoxIndex(typeof newIndex === 'number' ? newIndex : null);
       setIsDrawing(false);
     },
-    [editCaption],
+    [editCaption, editGrounded, isGrounded, wordSelection],
   );
 
   // keyboard events while open — skip nav while caption textarea is focused
@@ -384,10 +479,14 @@ export default function DatasetImageViewer({
 
   const isCaptionCurrent = caption.trim() === savedCaption.trim();
   const boundingBoxes = useMemo(() => parseBoundingBoxes(caption), [caption]);
-  const canShowBoxes = Boolean(boundingBoxes && imgPath && !isAudio(imgPath) && !isVideo(imgPath));
+  const isImage = Boolean(imgPath && !isAudio(imgPath) && !isVideo(imgPath));
 
   // Boxes are derived from the (locally edited) caption for the image overlay.
-  const editBoxes = useMemo(() => extractBoxes(safeParse(caption)), [caption]);
+  const editBoxes = useMemo(
+    () => (isGrounded ? groundedEditableBoxes(parseGroundedCaption(caption)) : extractBoxes(safeParse(caption))),
+    [caption, isGrounded],
+  );
+  const canShowBoxes = Boolean((boundingBoxes || (isGrounded && editBoxes.length > 0)) && isImage);
 
   if (!mounted) return null;
 
@@ -448,6 +547,7 @@ export default function DatasetImageViewer({
                             boxes={editBoxes}
                             selectedIndex={selectedBoxIndex}
                             drawing={isDrawing}
+                            drawShape={isGrounded ? drawShape : 'box'}
                             onSelect={setSelectedBoxIndex}
                             onChangeBox={handleBoxChange}
                             onCreateBox={handleCreateBox}
@@ -553,23 +653,61 @@ export default function DatasetImageViewer({
                   onSave={saveCaption}
                   isDirty={!isCaptionCurrent}
                 />
+              ) : isGrounded ? (
+                <GroundedCaptionSidebar
+                  caption={caption}
+                  onChange={setCaption}
+                  selectedBoxIndex={selectedBoxIndex}
+                  onSelectBoxIndex={i => {
+                    setSelectedBoxIndex(i);
+                    if (i != null) setShowBoxes(true);
+                  }}
+                  wordSelection={wordSelection}
+                  onWordSelection={setWordSelection}
+                  canDraw={isImage}
+                  isDrawing={isDrawing}
+                  drawShape={drawShape}
+                  onDraw={shape => {
+                    setIsDrawing(shape != null);
+                    if (shape) {
+                      setDrawShape(shape);
+                      setShowBoxes(true);
+                    }
+                  }}
+                  onSave={saveCaption}
+                  isDirty={!isCaptionCurrent}
+                  onReset={resetGrounding}
+                />
               ) : (
-                <div
-                  className={classNames('flex-1 min-h-[8rem] rounded border-2 bg-gray-900 transition-colors', {
-                    'border-blue-500': !isCaptionCurrent,
-                    'border-gray-700': isCaptionCurrent,
-                  })}
-                >
-                  <textarea
-                    className="w-full h-full bg-transparent text-gray-100 text-sm p-2 resize-none outline-none focus:ring-0 focus:outline-none"
-                    placeholder={isCaptionLoaded ? 'Add a caption...' : 'Loading caption...'}
-                    value={caption}
-                    onChange={e => setCaption(e.target.value)}
-                    onKeyDown={handleCaptionKeyDown}
-                    onBlur={saveCaption}
-                    disabled={!isCaptionLoaded}
-                  />
-                </div>
+                <>
+                  <div
+                    className={classNames('flex-1 min-h-[8rem] rounded border-2 bg-gray-900 transition-colors', {
+                      'border-blue-500': !isCaptionCurrent,
+                      'border-gray-700': isCaptionCurrent,
+                    })}
+                  >
+                    <textarea
+                      className="w-full h-full bg-transparent text-gray-100 text-sm p-2 resize-none outline-none focus:ring-0 focus:outline-none"
+                      placeholder={isCaptionLoaded ? 'Add a caption...' : 'Loading caption...'}
+                      value={caption}
+                      onChange={e => setCaption(e.target.value)}
+                      onKeyDown={handleCaptionKeyDown}
+                      onBlur={saveCaption}
+                      disabled={!isCaptionLoaded}
+                    />
+                  </div>
+                  {/* a plain caption gets its boxes file from here */}
+                  {isImage && isCaptionLoaded && caption.trim() !== '' && !caption.trim().startsWith('{') && (
+                    <button
+                      type="button"
+                      onClick={() => setCaption(serializeGroundedCaption({ caption: caption.trim(), masks: [], raw: {} }))}
+                      title="Select words of this caption and draw where they are in the image"
+                      className="flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md border border-gray-600 text-gray-300 hover:bg-gray-800 text-xs transition-colors"
+                    >
+                      <SquareDashed className="w-3.5 h-3.5" /> Add boxes to this caption
+                    </button>
+                  )}
+                </>
               )}
             </div>
           </DialogPanel>
