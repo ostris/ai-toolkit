@@ -42,6 +42,29 @@ export const objToTags = (obj: Record<string, any>): string => {
     .join('\n');
 };
 
+export const formatBytes = (bytes: number) => {
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit++;
+  }
+  return `${unit === 0 ? value : value.toFixed(1)} ${units[unit]}`;
+};
+
+// Xd, Xm (months) or Xy by local calendar date, always rounded down
+export const formatAge = (date: Date, now: Date = new Date()) => {
+  let months = (now.getFullYear() - date.getFullYear()) * 12 + now.getMonth() - date.getMonth();
+  if (now.getDate() < date.getDate()) months--;
+  if (months >= 12) return `${Math.floor(months / 12)}y`;
+  if (months >= 1) return `${months}m`;
+  // UTC midnights so daylight saving changes can't shift the day count
+  const dayNumber = (d: Date) => Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 86400000;
+  const days = dayNumber(now) - dayNumber(date);
+  return `${Math.max(days, 0)}d`;
+};
+
 export const getFilename = (filePath: string) => {
   const idx = Math.max(filePath.lastIndexOf('/'), filePath.lastIndexOf('\\'));
   return idx === -1 ? filePath : filePath.slice(idx + 1);

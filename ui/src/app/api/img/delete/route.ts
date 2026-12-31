@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import fs from 'fs';
 import path from 'path';
 import { getDatasetsRoot, getTrainingFolder } from '@/server/settings';
+import { clearFolderSizeForFile } from '@/server/folderSizes';
 
 const fileExists = (p: string) => fs.promises.access(p).then(() => true).catch(() => false);
 
@@ -45,6 +46,7 @@ export async function POST(request: Request) {
     if (await fileExists(boxesPath)) {
       await fs.promises.unlink(boxesPath);
     }
+    clearFolderSizeForFile(imgPath);
 
     return NextResponse.json({ success: true });
   } catch (error) {
