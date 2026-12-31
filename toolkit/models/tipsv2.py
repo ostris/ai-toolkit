@@ -50,6 +50,34 @@ class Mlp(nn.Module):
         return x
 
 
+class SwiGLU(nn.Module):
+    """Gated MLP of the g14 tower."""
+
+    def __init__(
+        self,
+        in_features: int,
+        hidden_features: Optional[int] = None,
+        out_features: Optional[int] = None,
+        act_layer: Optional[Callable[..., nn.Module]] = None,
+        drop: float = 0.0,
+        bias: bool = True,
+    ) -> None:
+        super().__init__()
+        out_features = out_features or in_features
+        hidden_features = hidden_features or in_features
+        # 2/3 for the gate, rounded up to a multiple of 8
+        hidden_features = (int(hidden_features * 2 / 3) + 7) // 8 * 8
+        self.w12 = nn.Linear(in_features, 2 * hidden_features, bias=bias)
+        self.w3 = nn.Linear(hidden_features, out_features, bias=bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        gate, value = self.w12(x).chunk(2, dim=-1)
+        return self.w3(F.silu(gate) * value)
+
+
+_FFN_LAYERS = {"mlp": Mlp, "swiglu": SwiGLU}
+
+
 def _make_2tuple(x):
     if isinstance(x, tuple):
         assert len(x) == 2
@@ -268,7 +296,7 @@ class VisionTransformer(nn.Module):
             else None
         )
 
-        if ffn_layer != "mlp":
+        if ffn_layer not in _FFN_LAYERS:
             raise NotImplementedError(
                 f"ffn_layer={ffn_layer!r} not supported in local port"
             )
@@ -285,7 +313,7 @@ class VisionTransformer(nn.Module):
                     ffn_bias=ffn_bias,
                     drop_path=dpr[i],
                     norm_layer=norm_layer,
-                    ffn_layer=Mlp,
+                    ffn_layer=_FFN_LAYERS[ffn_layer],
                     init_values=init_values,
                 )
                 for i in range(depth)
@@ -478,6 +506,18 @@ def _vit_so400m(patch_size: int = 14, **kwargs) -> VisionTransformer:
         depth=27,
         num_heads=16,
         mlp_ratio=4304 / 1152,
+        num_register_tokens=1,
+        **kwargs,
+    )
+
+
+def _vit_giant2(patch_size: int = 14, **kwargs) -> VisionTransformer:
+    return VisionTransformer(
+        patch_size=patch_size,
+        embed_dim=1536,
+        depth=40,
+        num_heads=24,
+        mlp_ratio=4,
         num_register_tokens=1,
         **kwargs,
     )
@@ -921,7 +961,11 @@ class TIPSv2DPTModel(nn.Module):
 # ─────────────────────── Vision-only encoder (no DPT) ───────────────────────
 
 
-_VISION_BUILDERS = {"vit_base": _vit_base, "vit_so400m": _vit_so400m}
+_VISION_BUILDERS = {
+    "vit_base": _vit_base,
+    "vit_so400m": _vit_so400m,
+    "vit_giant2": _vit_giant2,
+}
 
 
 @dataclass
@@ -1008,7 +1052,7 @@ class TIPSv2VisionModel(nn.Module):
         dtype: torch.dtype = torch.float32,
         cache_dir: Optional[str] = None,
     ) -> "TIPSv2VisionModel":
-        """Build the vision encoder and load its weights from the hub.
+        """Build the vision encoder and load its weights from the hub or a .safetensors file.
 
         Loads only the ``vision_encoder.*`` tensors from ``model.safetensors`` and
         picks the vision architecture from their shapes.
@@ -1016,7 +1060,10 @@ class TIPSv2VisionModel(nn.Module):
         from huggingface_hub import hf_hub_download
         from safetensors.torch import load_file
 
-        ckpt = hf_hub_download(model_id, "model.safetensors", cache_dir=cache_dir)
+        if model_id.endswith(".safetensors"):
+            ckpt = model_id
+        else:
+            ckpt = hf_hub_download(model_id, "model.safetensors", cache_dir=cache_dir)
         state = load_file(ckpt)
         # Repo stores vision + text encoders — keep only vision_encoder.*.
         state = {k: v for k, v in state.items() if k.startswith("vision_encoder.")}
@@ -1028,10 +1075,11 @@ class TIPSv2VisionModel(nn.Module):
         depth = 1 + max(int(k.split(".")[2]) for k in state if k.startswith("vision_encoder.blocks."))
         patch_size = state["vision_encoder.patch_embed.proj.weight"].shape[-1]
         side = math.isqrt(state["vision_encoder.pos_embed"].shape[1] - 1)
-        vision_fn = {(768, 12): "vit_base", (1152, 27): "vit_so400m"}.get((width, depth))
+        vision_fn = {(768, 12): "vit_base", (1152, 27): "vit_so400m", (1536, 40): "vit_giant2"}.get((width, depth))
         if vision_fn is None:
             raise NotImplementedError(f"{model_id}: no builder for a vision encoder of width {width}, depth {depth}")
-        model = cls({"vision_fn": vision_fn, "patch_size": patch_size, "img_size": side * patch_size})
+        ffn_layer = "swiglu" if "vision_encoder.blocks.0.mlp.w12.weight" in state else "mlp"
+        model = cls({"vision_fn": vision_fn, "ffn_layer": ffn_layer, "patch_size": patch_size, "img_size": side * patch_size})
 
         missing, unexpected = model.load_state_dict(state, strict=False)
         if missing:
