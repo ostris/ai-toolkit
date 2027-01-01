@@ -892,15 +892,22 @@ class StableDiffusion:
             text_encoder_2 = T5EncoderModel.from_pretrained(base_model_path, subfolder="text_encoder_2",
                                                             torch_dtype=dtype)
 
-            text_encoder_2.to(self.device_torch, dtype=dtype)
-            flush()
-
             if self.model_config.quantize_te:
                 self.print_and_status_update("Quantizing T5")
-                quantize(text_encoder_2, weights=get_qtype(self.model_config.qtype))
+                # quantize layer by layer on the gpu, so the full bf16 T5 (~9.5 GB)
+                # never sits on the gpu next to the already quantized transformer
+                quantize(
+                    text_encoder_2,
+                    weights=get_qtype(self.model_config.qtype),
+                    quantize_device=self.device_torch,
+                    keep_on_quantize_device=True,
+                )
                 freeze(text_encoder_2)
-                flush()
-                
+                text_encoder_2.to(self.device_torch)
+            else:
+                text_encoder_2.to(self.device_torch, dtype=dtype)
+            flush()
+
             self.print_and_status_update("Loading CLIP")
             text_encoder = CLIPTextModel.from_pretrained(base_model_path, subfolder="text_encoder", torch_dtype=dtype)
             tokenizer = CLIPTokenizer.from_pretrained(base_model_path, subfolder="tokenizer", torch_dtype=dtype)
