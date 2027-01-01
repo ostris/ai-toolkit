@@ -155,7 +155,7 @@ class Engine:
         self.holder = None
         self.holder_key: Optional[str] = None
         self.holder_model: Optional[dict] = None
-        self.holder_is_legacy = False
+        self.legacy_sampler: Optional[str] = None
         self.lora_stack = None
         self.stats = {"holder_loads": 0, "generations": 0, "errors": 0, "cancelled": 0, "oom_retries": 0}
         self._lock = threading.Lock()
@@ -242,6 +242,7 @@ class Engine:
         self.holder = None
         self.holder_key = None
         self.holder_model = None
+        self.legacy_sampler = None
         if holder is not None:
             for attr in ("pipeline", "model", "vae", "text_encoder", "image_encoder", "adapter", "network"):
                 try:
@@ -369,7 +370,7 @@ class Engine:
         self.loading = True
         try:
             try:
-                holder, is_legacy = self._build_holder(job, model)
+                holder, legacy_sampler = self._build_holder(job, model)
             except torch.OutOfMemoryError:
                 # components the previous model needed but this one does not
                 # were still resident: free them and try once more
@@ -378,7 +379,7 @@ class Engine:
                 freed = self.pool.release_unused()
                 flush()
                 job.emit("status", message=f"Freed {freed / 1e9:.1f} GB, retrying load")
-                holder, is_legacy = self._build_holder(job, model)
+                holder, legacy_sampler = self._build_holder(job, model)
         finally:
             ComponentPool.current = None
             self.loading = False
@@ -389,7 +390,7 @@ class Engine:
         self.holder = holder
         self.holder_key = key
         self.holder_model = model
-        self.holder_is_legacy = is_legacy
+        self.legacy_sampler = legacy_sampler
         self.lora_stack = None
         self._apply_loras(job, lora_specs, lora_mode)
         return holder
@@ -503,8 +504,8 @@ class Engine:
     def _build_holder(self, job: GenerationJob, model: dict):
         model_config = self._build_model_config(model)
         ModelClass = get_model_class(model_config)
-        is_legacy = not hasattr(ModelClass, "get_train_scheduler")
-        if is_legacy:
+        legacy_sampler = None
+        if not hasattr(ModelClass, "get_train_scheduler"):
             from toolkit.sampler import get_sampler
 
             legacy_arch = "sd"
@@ -514,8 +515,10 @@ class Engine:
                 legacy_arch = "flux"
             elif model_config.is_lumina2:
                 legacy_arch = "lumina2"
+            # StableDiffusion.generate_images rebuilds the scheduler from this name.
+            legacy_sampler = "flowmatch" if legacy_arch in ("flux", "lumina2") else "ddpm"
             sampler = get_sampler(
-                "ddpm",
+                legacy_sampler,
                 {"prediction_type": "v_prediction" if model_config.is_v_pred else "epsilon"},
                 arch=legacy_arch,
             )
@@ -545,7 +548,7 @@ class Engine:
             "status",
             message=f"Loaded {model['arch']} in {time.perf_counter() - t0:.1f}s (pool hits {p['hits']}, misses {p['misses']})",
         )
-        return holder, is_legacy
+        return holder, legacy_sampler
 
     # ------------------------------------------------------------------ run
     def _resolve_asset(self, value):
@@ -633,7 +636,7 @@ class Engine:
             holder.sample_step_hook = step_hook
             if hasattr(holder, "add_status_update_hook"):
                 holder._status_update_hooks.append(status_hook)
-            gen_kwargs = {"sampler": "ddpm"} if self.holder_is_legacy else {}
+            gen_kwargs = {"sampler": self.legacy_sampler} if self.legacy_sampler else {}
             self.status_cb(f"Generating with {arch}")
             before = set(_list_outputs(out_dir))
             t_gen = time.perf_counter()

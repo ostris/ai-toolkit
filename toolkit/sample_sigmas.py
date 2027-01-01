@@ -14,6 +14,7 @@ and rewrites `sigmas`/`timesteps` after the original has sized its state.
 Pipelines that build their own grid take `sigmas=` directly.
 """
 
+from functools import wraps
 from typing import Callable, List, Optional, Sequence
 
 import torch
@@ -138,6 +139,7 @@ def install_sample_sigma_override(
         orig = cls.__dict__["set_timesteps"] if own else cls.set_timesteps
 
         def make(orig):
+            @wraps(orig)
             def set_timesteps(self, *args, **kwargs):
                 out = orig(self, *args, **kwargs)
                 sigmas = getattr(holder, "sample_sigmas", None)
