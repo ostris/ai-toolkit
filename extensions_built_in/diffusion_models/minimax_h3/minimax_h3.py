@@ -791,6 +791,21 @@ class MinimaxH3Model(BaseModel):
         )  # (B*2, 1, samples)
         return waveform.reshape(b, packing.AUDIO_CHANNELS, -1)
 
+    @staticmethod
+    def _fit_audio_rows(rows: torch.Tensor, a_lat: int) -> torch.Tensor:
+        """Trim or pad each channel of packed (..., 2*T, C) rows to a_lat frames."""
+        t, remainder = divmod(rows.shape[-2], packing.AUDIO_CHANNELS)
+        if remainder:
+            raise ValueError("Packed audio rows must split evenly between channels")
+        if t == a_lat:
+            return rows
+        per_ch = rows.unflatten(-2, (packing.AUDIO_CHANNELS, t))
+        if t > a_lat:
+            per_ch = per_ch[..., :a_lat, :]
+        else:
+            per_ch = torch.nn.functional.pad(per_ch, (0, 0, 0, a_lat - t))
+        return per_ch.flatten(-3, -2)
+
     @torch.no_grad()
     def encode_audio(self, audio_data_list):
         """[{"waveform": (C, L), "sample_rate": int}, ...] -> packed audio
@@ -818,10 +833,8 @@ class MinimaxH3Model(BaseModel):
             z = self.audio_vae.encode(waveform.unsqueeze(1))  # (2, 32, T)
             packed.append(pack_audio_latents(z.unsqueeze(0)))  # (1, 2*T, 32)
 
-        max_len = max(p.shape[1] for p in packed)
-        packed = [
-            torch.nn.functional.pad(p, (0, 0, 0, max_len - p.shape[1])) for p in packed
-        ]
+        max_lat = max(p.shape[1] for p in packed) // packing.AUDIO_CHANNELS
+        packed = [self._fit_audio_rows(p, max_lat) for p in packed]
         return torch.cat(packed, dim=0).to(self.device_torch, self.torch_dtype)
 
     # ------------------------------------------------------------------
@@ -931,12 +944,7 @@ class MinimaxH3Model(BaseModel):
             sa = sigma_a.view(-1, 1, 1)
             expected_rows = a_lat * packing.AUDIO_CHANNELS
             if raw_audio is not None:
-                if raw_audio.shape[1] > expected_rows:
-                    raw_audio = raw_audio[:, :expected_rows]
-                elif raw_audio.shape[1] < expected_rows:
-                    raw_audio = torch.nn.functional.pad(
-                        raw_audio, (0, 0, 0, expected_rows - raw_audio.shape[1])
-                    )
+                raw_audio = self._fit_audio_rows(raw_audio, a_lat)
             # no soundtrack: silence (zeros) noised at the audio sigma rides
             # along without contributing to the loss
             silence_rows = sa * torch.randn(
@@ -1569,18 +1577,6 @@ class MinimaxH3Ref2VAModel(MinimaxH3Model):
                 )
             )
             all_rows.append(patchify_video_latents(ref_latents).to(dtype))
-
-    @staticmethod
-    def _fit_audio_rows(rows: torch.Tensor, a_lat: int) -> torch.Tensor:
-        """Trim/pad channel-major packed rows (2*T, C) to 2*a_lat rows,
-        per stereo channel."""
-        t = rows.shape[0] // 2
-        per_ch = rows.reshape(2, t, rows.shape[-1])
-        if t > a_lat:
-            per_ch = per_ch[:, :a_lat]
-        elif t < a_lat:
-            per_ch = torch.nn.functional.pad(per_ch, (0, 0, 0, a_lat - t))
-        return per_ch.reshape(2 * a_lat, rows.shape[-1])
 
     def generate_single_image(
         self,
