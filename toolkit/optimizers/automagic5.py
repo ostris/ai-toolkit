@@ -561,6 +561,17 @@ class Automagic5(Automagic3):
 
            lr *= exp(snr * lr_rate)
 
+    3. Solo pools (fixes one oversensitive tensor pinning everyone's lr).
+       Raw-gradient weighting lets a tensor with a huge gradient (e.g. a text
+       projector fed by massive activations) own the pooled vote, so its
+       overshoot holds the whole pool at the tiny lr only it needs. A tensor
+       that averages over ``isolate_vote_share`` of its pool's vote for
+       ``isolate_steps`` steps, while holding a minority of its weights, moves
+       to its own pool with its own lr. Runs where that never happens are
+       unaffected. ``auto_isolate_sensitive_layers=False`` turns it off.
+       ``isolate_layers_that_contain`` (name parts) isolates layers from the
+       start, each with its own lr, and works with the automatic part off.
+
     Uses fused Triton kernels on CUDA when Triton is installed, falling back
     automatically to identical eager PyTorch ops otherwise.
     """
@@ -582,6 +593,10 @@ class Automagic5(Automagic3):
         kahan: bool = True,
         kahan_bits: int = 8,
         auto_pools: bool = False,
+        auto_isolate_sensitive_layers: bool = True,
+        isolate_vote_share: float = 2.0 / 3.0,  # a bare majority made mild cases worse
+        isolate_steps: int = 50,
+        isolate_layers_that_contain=None,
         fused: bool = True,
         use_triton: bool = True,
     ):
@@ -598,6 +613,10 @@ class Automagic5(Automagic3):
         kahan_bits = 0 if not kahan else int(kahan_bits)
         if kahan_bits not in (0, 4, 8, 16):
             raise ValueError(f"kahan_bits ({kahan_bits}) must be 0, 4, 8, or 16")
+        if not 0.0 < isolate_vote_share < 1.0:
+            raise ValueError(f"isolate_vote_share ({isolate_vote_share}) must be in (0, 1)")
+        if int(isolate_steps) < 1:
+            raise ValueError(f"isolate_steps ({isolate_steps}) must be >= 1")
         self.beta1 = float(beta1)
         self.use_momentum = self.beta1 > 0.0
         # Single int8 buffer acts as both momentum (when beta1 > 0) and alignment tracker
@@ -609,6 +628,14 @@ class Automagic5(Automagic3):
         self.auto_pools = bool(auto_pools)
         self.use_triton = bool(use_triton) and _HAS_TRITON
         self._rng_counter = 1
+        self.auto_isolate_sensitive_layers = bool(auto_isolate_sensitive_layers)
+        self.isolate_vote_share = float(isolate_vote_share)
+        self.isolate_steps = int(isolate_steps)
+        if isinstance(isolate_layers_that_contain, str):
+            isolate_layers_that_contain = [isolate_layers_that_contain]
+        self.isolate_layers_that_contain = [str(s) for s in isolate_layers_that_contain or [] if s]
+        self._solo = {}  # params voted out of their shared pool -> split order, from 1
+        self._param_names = {}
         super().__init__(
             params,
             lr=lr,
@@ -630,7 +657,7 @@ class Automagic5(Automagic3):
         # Partition each param_group into static vote pools: (group, params, role, total_numel)
         pools = []
         for gi, group in enumerate(self.param_groups):
-            params = list(group["params"])
+            params = [p for p in group["params"] if p not in self._solo]
             if not params:
                 continue
             if not self.auto_pools:
@@ -668,6 +695,9 @@ class Automagic5(Automagic3):
                     pools.append((group, chunk, role, sum(p.numel() for p in chunk)))
             tail_chunk = mats[body:]
             pools.append((group, tail_chunk, "late", sum(p.numel() for p in tail_chunk)))
+        group_of = {p: group for group in self.param_groups for p in group["params"]}
+        for i, p in enumerate(p for p in self._solo if p in group_of):
+            pools.append((group_of[p], [p], f"solo_{i}", p.numel()))
         return pools
 
     def _rebuild_group_index(self) -> None:
@@ -683,6 +713,96 @@ class Automagic5(Automagic3):
         self._group_denom = [None] * n
         self._group_sig_mean = [None] * n
         self._group_sig_sq = [None] * n
+        self._group_bounds = [{} for _ in range(n)]
+        self._vote_share = [None] * n
+        self._vote_steps = [0] * n
+
+    def set_param_names(self, names: dict) -> None:
+        """{param: name}, for printed messages and isolate_layers_that_contain."""
+        self._param_names = dict(names)
+        if not self.isolate_layers_that_contain:
+            return
+        added = self._isolate_named_layers()
+        if added:
+            self._rebuild_group_index()
+            lines = [f" - isolating layer {self._describe_param(p)}" for p in added]
+            print("\n".join(["\nAutomagic5: isolate_layers_that_contain", *lines]) + "\n")
+        for part in self.isolate_layers_that_contain:
+            if not any(self._name_contains(p, part) for g in self.param_groups for p in g["params"]):
+                print(f"\nAutomagic5: WARNING no trained layer contains '{part}'\n")
+
+    def _name_contains(self, p: torch.Tensor, part: str) -> bool:
+        # "transformer." in front also works, like in only_if_contains
+        name = self._param_names.get(p)
+        return name is not None and part in f"transformer.{name}"
+
+    def _isolate_named_layers(self) -> list:
+        added = []
+        for group in self.param_groups:
+            for p in group["params"]:
+                if p not in self._solo and any(
+                    self._name_contains(p, part) for part in self.isolate_layers_that_contain
+                ):
+                    self._solo[p] = max(self._solo.values(), default=0) + 1
+                    added.append(p)
+        return added
+
+    def _describe_param(self, p: torch.Tensor) -> str:
+        return f"{self._param_names.get(p, 'unnamed parameter')} {tuple(p.shape)}"
+
+    def _split_hijacked_pool(self, pi: int) -> None:
+        """Move a tensor that dominates its pool's vote into its own pool."""
+        group, pool_params, role, numel = self._pools[pi]
+        bounds = self._group_bounds[pi]
+        self._group_bounds[pi] = {}
+        if len(pool_params) < 3 or not bounds:
+            return
+        # Bounds arrive in backward order, and params without a grad this step have none
+        zero = torch.zeros_like(next(iter(bounds.values())))
+        vals = torch.stack([bounds.get(p, zero).to(zero.device) for p in pool_params])
+        vals = vals / vals.sum().clamp(min=1e-30)
+        # Mean of the per-step shares, so a single spiking step can not split a pool
+        if self._vote_share[pi] is None:
+            self._vote_share[pi] = torch.zeros_like(vals)
+        self._vote_share[pi].add_(vals)
+        self._vote_steps[pi] += 1
+        if self._vote_steps[pi] < self.isolate_steps:
+            return
+        top, idx = (self._vote_share[pi] / self._vote_steps[pi]).max(dim=0)
+        self._vote_share[pi] = None
+        self._vote_steps[pi] = 0
+        if float(top) <= self.isolate_vote_share:
+            return
+        p = pool_params[int(idx)]
+        if 2 * p.numel() >= numel:
+            return
+        self._solo[p] = max(self._solo.values(), default=0) + 1
+        self.state[p]["solo"] = self._solo[p]
+        rest = [q for q in pool_params if q is not p]
+        self._pools[pi] = (group, rest, role, numel - p.numel())
+        solo_role = f"solo_{sum(1 for x in self._pools if x[2].startswith('solo_'))}"
+        self._pools.append((group, [p], solo_role, p.numel()))
+        self._param_pool_index[p] = len(self._pools) - 1
+        self._pool_lr_t.append(self._pool_lr_t[pi].clone())
+        # Both votes start over, the old average was mostly this tensor's
+        self._group_sig_mean[pi] = None
+        self._group_sig_sq[pi] = None
+        for per_pool in (
+            self._group_dot,
+            self._group_denom,
+            self._group_sig_mean,
+            self._group_sig_sq,
+            self._vote_share,
+        ):
+            per_pool.append(None)
+        self._group_bounds.append({})
+        self._vote_steps.append(0)
+        print(
+            f"\nAutomagic5:\n"
+            f" - isolating sensitive layer {self._describe_param(p)}.\n"
+            f"    It held {float(top):.0%} of the lr vote over {self.isolate_steps} steps with "
+            f"{p.numel() / numel:.2%} of the weights, so it now has its own lr\n"
+        )
 
     def _get_kahan_rem(self, p: torch.Tensor, state: dict):
         # Transient bf16 Kahan remainder (never saved/restored); lazily initialized on first update
@@ -708,6 +828,8 @@ class Automagic5(Automagic3):
     def _init_state(self, p: torch.Tensor, group: dict) -> None:
         state = self.state[p]
         state["step"] = 0
+        if p in self._solo:
+            state["solo"] = self._solo[p]
         # Inherit live pool lr so dropped/restarted params (e.g. merge_network_on_save) never desync
         pi = self._param_pool_index.get(p)
         pool_lr = self._pool_lr_t[pi] if pi is not None else None
@@ -780,13 +902,20 @@ class Automagic5(Automagic3):
         dst_i8.copy_(src_fp32.to(torch.int8))
 
     def _accum_group_stats(
-        self, gi: int, dot: torch.Tensor, grad_sq: torch.Tensor, m_sq: torch.Tensor
+        self,
+        gi: int,
+        p: torch.Tensor,
+        dot: torch.Tensor,
+        grad_sq: torch.Tensor,
+        m_sq: torch.Tensor,
     ) -> None:
         # Per-tensor Cauchy-Schwarz bound avoids cross-term inflation from tiny high-grad norms/heads
         bound = (grad_sq * m_sq).sqrt()
+        if self.auto_isolate_sensitive_layers:
+            self._group_bounds[gi][p] = bound
         if self._group_dot[gi] is None:
             self._group_dot[gi] = dot
-            self._group_denom[gi] = bound
+            self._group_denom[gi] = bound.clone()
         else:
             acc = self._group_dot[gi]
             dev = acc.device
@@ -1006,7 +1135,7 @@ class Automagic5(Automagic3):
             state["exp_avg_sq"].copy_(new_v)
         if compute_dot:
             self._accum_group_stats(
-                gi, stats[1].clone(), grad_sq_sum.clone(), stats[2] * has_grad
+                gi, p, stats[1].clone(), grad_sq_sum.clone(), stats[2] * has_grad
             )
 
         state["step"] = step + 1
@@ -1059,7 +1188,7 @@ class Automagic5(Automagic3):
         if step >= 1 and pi is not None:
             dot = (grad * recent_move).sum()
             m_sq = (recent_move * recent_move).sum() * has_grad
-            self._accum_group_stats(pi, dot, grad_sq_sum.clone(), m_sq)
+            self._accum_group_stats(pi, p, dot, grad_sq_sum.clone(), m_sq)
 
         beta2 = group["beta2"]
         eps = group["eps"]
@@ -1191,6 +1320,9 @@ class Automagic5(Automagic3):
     # ----------------------------------------------------------- optimizer API
 
     def _apply_group_votes(self) -> None:
+        if self.isolate_layers_that_contain and not self._param_names:
+            print("\nAutomagic5: WARNING isolate_layers_that_contain is ignored, this trainer gives no layer names\n")
+            self.isolate_layers_that_contain = []
         for pi, (group, pool_params, _, _) in enumerate(self._pools):
             dot = self._group_dot[pi]
             if dot is None:
@@ -1235,6 +1367,9 @@ class Automagic5(Automagic3):
                 lr_t.copy_(pool_lr if pool_lr.device == lr_t.device else pool_lr.to(lr_t.device))
             self._group_dot[pi] = None
             self._group_denom[pi] = None
+        if self.auto_isolate_sensitive_layers:
+            for pi in range(len(self._pools)):
+                self._split_hijacked_pool(pi)
 
     def _pool_lr(self, pi: int, group: dict, pool_params: list) -> float:
         pool_lr = self._pool_lr_t[pi] if pi < len(self._pool_lr_t) else None
@@ -1246,9 +1381,18 @@ class Automagic5(Automagic3):
                 return float(st["lr"])
         return float(group["lr"])
 
+    def _shown_pools(self) -> list:
+        # Isolated layers have their own logs; they only count when their group has nothing else
+        shared = {id(g) for g, _, role, _ in self._pools if not role.startswith("solo_")}
+        return [
+            (pi, pool)
+            for pi, pool in enumerate(self._pools)
+            if id(pool[0]) not in shared or not pool[2].startswith("solo_")
+        ]
+
     def get_learning_rates(self) -> list:
         by_group = {id(g): [0.0, 0] for g in self.param_groups}
-        for pi, (group, pool_params, _, n) in enumerate(self._pools):
+        for pi, (group, pool_params, _, n) in self._shown_pools():
             acc = by_group.get(id(group))
             if acc is not None:
                 acc[0] += self._pool_lr(pi, group, pool_params) * n
@@ -1262,7 +1406,7 @@ class Automagic5(Automagic3):
 
     def get_avg_learning_rate(self) -> float:
         weighted, total = 0.0, 0
-        for pi, (group, pool_params, _, n) in enumerate(self._pools):
+        for pi, (group, pool_params, _, n) in self._shown_pools():
             weighted += self._pool_lr(pi, group, pool_params) * n
             total += n
         if total > 0:
@@ -1293,6 +1437,16 @@ class Automagic5(Automagic3):
             else v
             for k, v in sd["state"].items()
         }
+        if self.auto_isolate_sensitive_layers or self._solo:
+            count = sum(p.numel() for p in self._solo)
+            print(
+                f"Automagic5: {len(self._solo)} sensitive layers isolated ({count:,} parameters)"
+            )
+            for p in self._solo:
+                # From the pool, the param's own state may have been dropped
+                pi = self._param_pool_index[p]
+                lr = self._pool_lr(pi, self._pools[pi][0], [p])
+                print(f"  - {self._describe_param(p)}, lr {lr:.2e}")
         return sd
 
     def load_state_dict(self, state_dict):
@@ -1310,6 +1464,16 @@ class Automagic5(Automagic3):
         for group in self.param_groups:
             for k, v in self.defaults.items():
                 group[k] = v
+        # Same split order as before, so the solo_N logs keep their numbers
+        solo = [
+            (int(st["solo"]), p)
+            for p, st in param_saved_state.items()
+            if self.auto_isolate_sensitive_layers
+            and isinstance(st, dict)
+            and st.get("solo")
+        ]
+        self._solo = {p: n for n, p in sorted(solo, key=lambda x: x[0])}
+        self._isolate_named_layers()
         self._rebuild_group_index()
 
         # Sync each vote pool to the geometric median of its saved LRs
@@ -1342,6 +1506,10 @@ class Automagic5(Automagic3):
                 if not st:
                     continue
                 orig = param_saved_state.get(p) or {}
+                if p in self._solo:
+                    st["solo"] = self._solo[p]
+                else:
+                    st.pop("solo", None)
                 # Drop legacy v3/v4 keys and transient Kahan remainder on resume
                 for old_key in ("sign_history", "hist_idx", "hist_fill", "sens_ref", "kahan_rem"):
                     st.pop(old_key, None)

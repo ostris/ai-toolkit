@@ -730,6 +730,18 @@ class BaseSDTrainProcess(BaseTrainProcess):
             self.ema.train()
         flush()
 
+    def get_param_names(self):
+        # {param: name} for everything that could be training
+        modules = [self.network, self.adapter, self.embedding, self.decorator, self.sd.unet, self.sd.refiner_unet]
+        text_encoder = self.sd.text_encoder
+        modules += text_encoder if isinstance(text_encoder, list) else [text_encoder]
+        names = {}
+        for module in modules:
+            if isinstance(module, torch.nn.Module):
+                for name, param in module.named_parameters():
+                    names.setdefault(param, name.replace('_orig_mod.', ''))
+        return names
+
     # Called before the model is loaded
     def hook_before_model_load(self):
         # override in subclass
@@ -2179,6 +2191,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
         optimizer = get_optimizer(self.params, optimizer_type, learning_rate=self.train_config.lr,
                                   optimizer_params=self.train_config.optimizer_params)
         self.optimizer = optimizer
+        if hasattr(optimizer, 'set_param_names'):
+            optimizer.set_param_names(self.get_param_names())
         
         # set it to do paramiter swapping
         if self.train_config.do_paramiter_swapping:
