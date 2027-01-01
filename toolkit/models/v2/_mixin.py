@@ -80,6 +80,20 @@ def adopt_component(module: torch.nn.Module, wrapper_cls: type) -> torch.nn.Modu
             f"cannot adopt {type(module).__name__} into {wrapper_cls.__name__} "
             f"(expected a {base.__name__})"
         )
+    # Transformers 5 registers output-capture specs during model construction,
+    # keyed by str(type(model)). A class swap bypasses that registration and
+    # silently drops requested hidden states (e.g. Lumina2's Gemma2 features).
+    if getattr(module, "_can_record_outputs", None):
+        try:
+            from transformers.utils.output_capturing import _CAN_RECORD_REGISTRY
+        except ImportError:
+            pass  # Older Transformers versions do not use this registry.
+        else:
+            source_key = str(type(module))
+            if source_key in _CAN_RECORD_REGISTRY:
+                _CAN_RECORD_REGISTRY.setdefault(
+                    str(wrapper_cls), _CAN_RECORD_REGISTRY[source_key]
+                )
     module.__class__ = wrapper_cls
     return module
 
