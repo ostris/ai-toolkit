@@ -407,7 +407,7 @@ class Wan21(BaseModel):
         self.print_and_status_update("Loading VAE")
         # todo, example does float 32? check if quality suffers
         
-        if self._wan_vae_path is not None:
+        if self._wan_vae_path is not None and not os.path.isfile(os.path.join(model_path, "vae", "config.json")):
             # load the vae from individual repo
             vae = WanVAE.load_model(self._wan_vae_path, dtype=dtype, subfolder="")
         else:
