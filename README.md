@@ -250,8 +250,8 @@ I have also created a short video showing how to get started using AI Toolkit wi
 git clone https://github.com/ostris/ai-toolkit.git
 cd ai-toolkit
 git submodule update --init --recursive
-python -m venv venv
-source venv/bin/activate
+python -m venv ../venv-ai-toolkit
+source ../venv-ai-toolkit/bin/activate
 pip install torch
 pip install -r requirements.txt
 pip install --upgrade accelerate transformers diffusers huggingface_hub #Optional, run it if you run into issues

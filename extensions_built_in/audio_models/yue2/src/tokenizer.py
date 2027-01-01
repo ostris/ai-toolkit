@@ -119,9 +119,9 @@ class SheetSage2Transcriber:
         from .sheetsage_decoder import ScoreDecoder
         from .sheetsage_generate import FastConstrainedGenerate
 
-        cfg = AutoConfig.from_pretrained(repo, trust_remote_code=True)
+        cfg = AutoConfig.from_pretrained(repo, revision="b83c3d79a6d98bcffaf8f9ed112c90aa887887bc", trust_remote_code=True)
         cfg.weights_format = "merged"  # the Comfy file carries the LoRA already folded into the encoder
-        cls = get_class_from_dynamic_module(cfg.auto_map["AutoModel"], repo)
+        cls = get_class_from_dynamic_module(cfg.auto_map["AutoModel"], repo, revision="b83c3d79a6d98bcffaf8f9ed112c90aa887887bc")
         sys.modules[cls.__module__].BartDecoder = ScoreDecoder  # upstream targets transformers 4.45's BartDecoder
         pipeline = importlib.import_module(cls.__module__.rsplit(".", 1)[0] + ".pipeline_sheetsage2")
         if not isinstance(pipeline.constrained_prompt_generate, FastConstrainedGenerate):
@@ -186,8 +186,8 @@ class SemanticTokenizer(nn.Module):
         self.debug = debug
         from transformers import AutoFeatureExtractor, AutoModel
 
-        self.processor = AutoFeatureExtractor.from_pretrained(mert_repo, trust_remote_code=True)
-        self.mert = AutoModel.from_pretrained(mert_repo, trust_remote_code=True).eval()
+        self.processor = AutoFeatureExtractor.from_pretrained(mert_repo, revision="d8ba1c745e733b3908ce6ad16ebeb17ac7600a42", trust_remote_code=True)
+        self.mert = AutoModel.from_pretrained(mert_repo, revision="d8ba1c745e733b3908ce6ad16ebeb17ac7600a42", trust_remote_code=True).eval()
         self.mert.requires_grad_(False)
         _rebuild_rotary(self.mert)
         self.head = TokenizerHead()
