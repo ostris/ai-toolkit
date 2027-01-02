@@ -1,6 +1,7 @@
+import fs from 'fs';
 import path from 'path';
 import prisma from '@/server/prisma';
-import { defaultDatasetsFolder, defaultDataRoot } from '@/paths';
+import { defaultDatasetsFolder, defaultDataRoot, defaultModelsFolder, TOOLKIT_ROOT } from '@/paths';
 import { defaultTrainFolder } from '@/paths';
 import NodeCache from 'node-cache';
 
@@ -91,10 +92,28 @@ export const getDataRoot = async () => {
   return dataRoot;
 };
 
-// MODELS_PATH: env wins, then the setting, then <toolkit>/models
+// MODELS_PATH from the toolkit root .env: python jobs load that file, this server does not
+const getRootEnvModelsPath = async () => {
+  try {
+    const text = await fs.promises.readFile(path.join(TOOLKIT_ROOT, '.env'), 'utf8');
+    let found = '';
+    for (const line of text.split(/\r?\n/)) {
+      const m = line.match(/^\s*(?:export\s+)?MODELS_PATH\s*=\s*(.*)$/);
+      if (!m) continue;
+      const value = m[1].trim();
+      const quoted = value.match(/^(['"])(.*)\1/);
+      found = quoted ? quoted[2] : value.replace(/\s+#.*$/, '').trim();
+    }
+    return found;
+  } catch {
+    return '';
+  }
+};
+
+// MODELS_PATH as a job resolves it: env, then the setting, then the root .env, then <toolkit>/models
 export const getModelsPath = async () => {
   if (process.env.MODELS_PATH && process.env.MODELS_PATH.trim() !== '') return process.env.MODELS_PATH;
   const row = await prisma.settings.findFirst({ where: { key: 'MODELS_PATH' } });
-  if (row?.value && row.value !== '') return row.value;
-  return path.join(process.cwd(), '..', 'models');
+  if (row?.value && row.value !== '' && row.value !== defaultModelsFolder) return row.value;
+  return (await getRootEnvModelsPath()) || defaultModelsFolder;
 };

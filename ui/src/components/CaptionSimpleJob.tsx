@@ -353,7 +353,7 @@ const CaptionSimpleJob: React.FC<Props> = ({ jobConfig, setJobConfig, gpuIDs, se
                           setJobConfig(intVal, 'config.process[0].caption.mtp_depth');
                         }
                       }}
-                      options={mtpDepthOptions}
+                      options={selectedCaptionOption?.mtpDepthOptions ?? mtpDepthOptions}
                     />
                   </div>
                 )}

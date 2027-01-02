@@ -80,7 +80,8 @@ class SDTrainer(BaseSDTrainProcess):
         #     self.scaler._unscale_grads_ = _unscale_grads_replacer
 
         self.cached_blank_embeds: Optional[PromptEmbeds] = None
-        self.cached_trigger_embeds: Optional[PromptEmbeds] = None
+        # keyed by trigger word, datasets can have their own
+        self.cached_trigger_embeds: dict[str, PromptEmbeds] = {}
         self.diff_output_preservation_embeds: Optional[PromptEmbeds] = None
         # fallback class-only embeds for when the text encoder is unloaded and
         # per item DOP embeds were not cached to disk
@@ -379,8 +380,11 @@ class SDTrainer(BaseSDTrainProcess):
                 # cache embeddings
                 self.sd.text_encoder_to(self.device_torch)
                 self.cached_blank_embeds = self.encode_static_prompt("")
-                if self.trigger_word is not None:
-                    self.cached_trigger_embeds = self.encode_static_prompt(self.trigger_word)
+                # dataset configs already fall back to the global trigger word
+                for dataset in self.dataset_configs:
+                    trigger = dataset.trigger_word
+                    if trigger is not None and trigger not in self.cached_trigger_embeds:
+                        self.cached_trigger_embeds[trigger] = self.encode_static_prompt(trigger)
                 if self.train_config.diff_output_preservation:
                     self.cached_dop_class_embeds = self.encode_static_prompt(self.train_config.diff_output_preservation_class)
                     self.diff_output_preservation_embeds = self.cached_dop_class_embeds
@@ -1653,6 +1657,10 @@ class SDTrainer(BaseSDTrainProcess):
             prompts_1 = batch.get_caption_short_list()
             prompts_2 = conditioned_prompts
 
+        # one file item per latent, wraps when the batch is doubled
+        latent_items = [
+            batch.file_items[idx % len(batch.file_items)] for idx in range(noisy_latents.shape[0])
+        ]
             # make the batch splits
         if self.train_config.single_item_batching:
             if self.model_config.refiner_name_or_path is not None:
@@ -1663,6 +1671,7 @@ class SDTrainer(BaseSDTrainProcess):
             noise_list = torch.chunk(noise, batch_size, dim=0)
             timesteps_list = torch.chunk(timesteps, batch_size, dim=0)
             conditioned_prompts_list = [[prompt] for prompt in prompts_1]
+            latent_items_list = [[item] for item in latent_items]
             if imgs is not None:
                 imgs_list = torch.chunk(imgs, batch_size, dim=0)
             else:
@@ -1686,6 +1695,7 @@ class SDTrainer(BaseSDTrainProcess):
             noise_list = [noise]
             timesteps_list = [timesteps]
             conditioned_prompts_list = [prompts_1]
+            latent_items_list = [latent_items]
             imgs_list = [imgs]
             adapter_images_list = [adapter_images]
             clip_images_list = [clip_images]
@@ -1695,7 +1705,7 @@ class SDTrainer(BaseSDTrainProcess):
             else:
                 prompt_2_list = [prompts_2]
 
-        for noisy_latents, noise, timesteps, conditioned_prompts, imgs, adapter_images, clip_images, mask_multiplier, prompt_2 in zip(
+        for noisy_latents, noise, timesteps, conditioned_prompts, imgs, adapter_images, clip_images, mask_multiplier, prompt_2, latent_items in zip(
                 noisy_latents_list,
                 noise_list,
                 timesteps_list,
@@ -1704,7 +1714,8 @@ class SDTrainer(BaseSDTrainProcess):
                 adapter_images_list,
                 clip_images_list,
                 mask_multiplier_list,
-                prompt_2_list
+                prompt_2_list,
+                latent_items_list
         ):
 
             # if self.train_config.negative_prompt is not None:
@@ -1765,16 +1776,15 @@ class SDTrainer(BaseSDTrainProcess):
                                     self.device_torch, dtype=dtype
                                 )
                             else:
-                                embeds_to_use = self.cached_blank_embeds.clone().detach().to(
-                                    self.device_torch, dtype=dtype
-                                )
-                                if self.cached_trigger_embeds is not None and not is_reg:
-                                    embeds_to_use = self.cached_trigger_embeds.clone().detach().to(
-                                        self.device_torch, dtype=dtype
+                                embeds_to_use = []
+                                for item in latent_items:
+                                    item_embeds = self.cached_blank_embeds
+                                    if item.add_trigger_if_missing:
+                                        item_embeds = self.cached_trigger_embeds.get(item.trigger_word, item_embeds)
+                                    embeds_to_use.append(
+                                        item_embeds.clone().detach().to(self.device_torch, dtype=dtype)
                                     )
-                                conditional_embeds = concat_prompt_embeds(
-                                    [embeds_to_use] * noisy_latents.shape[0]
-                                )
+                                conditional_embeds = concat_prompt_embeds(embeds_to_use)
                             if self.train_config.do_cfg:
                                 unconditional_embeds = self.cached_blank_embeds.clone().detach().to(
                                     self.device_torch, dtype=dtype
@@ -1861,15 +1871,14 @@ class SDTrainer(BaseSDTrainProcess):
                             
                             if self.train_config.diff_output_preservation:
                                 # datasets can have their own trigger words, replace per item
-                                def replace_trigger_with_class(prompt, file_item):
-                                    trigger = file_item.trigger_word if file_item.trigger_word is not None else self.trigger_word
+                                def replace_trigger_with_class(prompt, trigger):
                                     if trigger is None:
                                         return prompt
                                     return prompt.replace(trigger, self.train_config.diff_output_preservation_class)
-                                dop_prompts = [replace_trigger_with_class(p, fi) for p, fi in zip(conditioned_prompts, batch.file_items)]
+                                dop_prompts = [replace_trigger_with_class(p, item.trigger_word) for p, item in zip(conditioned_prompts, latent_items)]
                                 dop_prompts_2 = None
                                 if prompt_2 is not None:
-                                    dop_prompts_2 = [replace_trigger_with_class(p, fi) for p, fi in zip(prompt_2, batch.file_items)]
+                                    dop_prompts_2 = [replace_trigger_with_class(p, item.trigger_word) for p, item in zip(prompt_2, latent_items)]
                                 self.diff_output_preservation_embeds = self.sd.encode_prompt(
                                     dop_prompts, dop_prompts_2,
                                     dropout_prob=self.train_config.prompt_dropout_prob,

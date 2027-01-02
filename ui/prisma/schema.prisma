@@ -4,7 +4,8 @@ generator client {
 
 datasource db {
   provider = "sqlite"
-  url      = "file:../../aitk_db.db"
+  // seconds to wait on a locked database, the default is 5
+  url      = "file:../../aitk_db.db?socket_timeout=30"
 }
 
 model Settings {

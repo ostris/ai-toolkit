@@ -2464,6 +2464,59 @@ export const AI_TOOLKIT_UI_MODELS: ModelArch[] = [
     hasMultiLinePrompts: true,
   },
   {
+    name: "ostris_mgit",
+    label: "Ostris MGIT (preview)",
+    group: "image",
+    defaults: {
+      // default updates when [selected, unselected] in the UI
+      // the all in one checkpoint (a local copy in the comfy checkpoints
+      // folder wins); a single-file .safetensors (fine-tune) loads as named
+      "config.process[0].model.name_or_path": [
+        "ostris/ostris_mgit_preview",
+        defaultNameOrPath,
+      ],
+      "config.process[0].model.quantize": [true, false],
+      "config.process[0].model.qtype": ["float8", "qfloat8"],
+      "config.process[0].model.quantize_te": [false, false],
+      "config.process[0].model.low_vram": [true, false],
+      // not a diffusion model: the trainer only needs a scheduler to exist
+      "config.process[0].sample.sampler": ["flowmatch", "flowmatch"],
+      "config.process[0].train.noise_scheduler": ["flowmatch", "flowmatch"],
+      "config.process[0].sample.width": [1024, 1024],
+      "config.process[0].sample.height": [1024, 1024],
+      "config.process[0].sample.guidance_scale": [3.5, 4],
+      "config.process[0].sample.sample_steps": [30, 25],
+      // prompts cache as token ids; the text runs inside the model
+      "config.process[0].train.unload_text_encoder": [false, false],
+      // every kwarg the arch reads, at its default
+      "config.process[0].model.model_kwargs": [
+        {
+          max_text_tokens: 256,
+          timestep_shift: 1,
+          first_timestep_chance: 0.1,
+          code_siglip_loss_weight: 1,
+          siglip_loss_cutoff: 0.2,
+          sample_temperature: 1,
+          sample_temperature_end: 0.2,
+          use_as_control_chance: 0,
+        },
+        {},
+      ],
+    },
+    disableSections: [
+      "network.conv",
+      "model.quantize_te",
+      "train.timestep_type",
+      "train.unload_text_encoder",
+    ],
+    // a control image is an image prompt: it replaces the caption
+    additionalSections: [
+      "datasets.control_path",
+      "sample.ctrl_img",
+      "model.low_vram",
+    ],
+  },
+  {
     name: "flux2_klein_4b",
     label: "FLUX.2-klein-base-4B",
     group: "image",

@@ -36,6 +36,11 @@ const docs: { [key: string]: ConfigDoc } = {
         word.
         <br />
         <br />
+        Each dataset can also have its own trigger word, which overrides this one for that dataset. This trigger word is
+        never added to the captions of regularization datasets, it only replaces <code>{'[trigger]'}</code> placeholders
+        in them. To add a trigger word to a regularization dataset, set it on the dataset itself.
+        <br />
+        <br />
         Trigger words will not automatically be added to your test prompts, so you will need to either add your trigger
         word manually or use the
         <code>{'[trigger]'}</code> placeholder in your test prompts as well.
@@ -49,6 +54,29 @@ const docs: { [key: string]: ConfigDoc } = {
         The name of a diffusers repo on Huggingface or the local path to the base model you want to train from. The
         folder needs to be in diffusers format for most models. For some models, such as SDXL and SD1, you can put the
         path to an all in one safetensors checkpoint here.
+      </>
+    ),
+  },
+  'datasets.trigger_word': {
+    title: 'Dataset Trigger Word',
+    description: (
+      <>
+        Optional: A trigger word for this dataset only. When set, it overrides the main trigger word for this dataset,
+        and the main trigger word will not be added to its captions. Leave it empty to use the main trigger word, which
+        is shown as the placeholder.
+        <br />
+        <br />
+        It works the same way as the main trigger word. If a caption does not contain it, it is added to the beginning
+        of the caption, and any <code>{'[trigger]'}</code> placeholder in the captions is replaced with it. This is
+        useful for training multiple concepts or characters at once, with a dataset and trigger word for each.
+        <br />
+        <br />
+        For regularization datasets, a trigger word set here is still added to the captions. The main trigger word is
+        never added to them, it only replaces <code>{'[trigger]'}</code> placeholders.
+        <br />
+        <br />
+        In your sample prompts, <code>{'[trigger]'}</code> only works for the main trigger word. To use this one in a
+        sample prompt, type the actual word.
       </>
     ),
   },
@@ -331,6 +359,42 @@ const docs: { [key: string]: ConfigDoc } = {
       </>
     ),
   },
+  'train.do_signal_correction_noise': {
+    title: 'Signal Correction Noise',
+    description: (
+      <>
+        Signal Correction Noise mixes a scaled, inverted copy of the target latent into the training noise before
+        adding it to the image. The goal is to force the model to produce a stronger, more decisive signal in its
+        predictions.
+        <br />
+        <br />
+        During normal training, the noisy input already contains part of the clean image, which lets the model lean on
+        that existing signal rather than pushing hard toward the target. By subtracting a portion of the latent from
+        the noise, the model has to work harder to recover the image and counter the inverted signal, resulting in
+        stronger signal output at inference.
+        <br />
+        <br />
+        The strength is automatically tapered by timestep so that it drops to zero at pure noise and never inverts the
+        noisy input itself. Signal Correction Noise Scale controls how strong the effect is (default 0.1). Higher
+        values push the model harder, but setting it too high can cause oversaturation or instability.
+      </>
+    ),
+  },
+  'train.gradient_checkpointing': {
+    title: 'Gradient Checkpointing',
+    description: (
+      <>
+        Enabled by default. Gradient Checkpointing dramatically reduces VRAM usage during training by discarding
+        intermediate activations during the forward pass and recomputing them during the backward pass instead of
+        keeping them all in GPU memory.
+        <br />
+        <br />
+        The tradeoff is extra compute on every step, which makes training slower. If you have plenty of spare VRAM,
+        turning this off can noticeably speed up training with identical results. If you run out of memory (OOM), leave
+        it enabled.
+      </>
+    ),
+  },
   'dataset.num_repeats': {
     title: 'Num Repeats',
     description: (
@@ -398,7 +462,8 @@ const docs: { [key: string]: ConfigDoc } = {
         Dropping captions helps the model learn the concept being trained without relying entirely on the caption, and
         helps preserve the model&apos;s ability to generate without a prompt. If a trigger word is set, the trigger word
         is still used when the caption is dropped, so the model still associates the dropped samples with your trigger
-        word. Regularization images, or images without a trigger word, drop to a fully blank caption.
+        word. Images without a trigger word, and regularization images without one set on their own dataset, drop to a
+        fully blank caption.
         <br />
         <br />
         Caption dropout also works when caching text embeddings. An additional embedding for the dropout caption (blank,

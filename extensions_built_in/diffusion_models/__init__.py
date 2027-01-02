@@ -34,6 +34,7 @@ from .flux3 import Flux3Model
 from .moss_image import MossImageModel
 from .fibo2 import Fibo2Model
 from .sensenova import SenseNovaModel
+from .ostris_mgit import OstrisMGITModel
 
 AI_TOOLKIT_MODELS = [
     # put a list of models here
@@ -84,4 +85,5 @@ AI_TOOLKIT_MODELS = [
     MossImageModel,
     Fibo2Model,
     SenseNovaModel,
+    OstrisMGITModel,
 ]

@@ -1,7 +1,7 @@
 import math
 from typing import List
 import torch
-from toolkit.optimizers.optimizer_utils import copy_stochastic, stochastic_grad_accummulation
+from toolkit.optimizers.optimizer_utils import copy_stochastic, stochastic_grad_accummulation, update_parameter
 from optimum.quanto import QBytesTensor
 import random
 
@@ -327,8 +327,11 @@ class Adafactor(torch.optim.Optimizer):
             if group["weight_decay"] != 0:
                 data.add_(data, alpha=(-group["weight_decay"] * lr))
             data.add_(-update)
-            if p.dtype != torch.float32 and self.stochastic_rounding:
-                copy_stochastic(target, data)
+            if p.dtype != torch.float32:
+                if self.stochastic_rounding:
+                    copy_stochastic(target, data)
+                else:
+                    target.copy_(data)
 
     @torch.no_grad()
     def _step_param(self, p, group):
@@ -434,9 +437,13 @@ class Adafactor(torch.optim.Optimizer):
 
         p_data_fp32.add_(-update)
 
-        if p.dtype != torch.float32 and self.stochastic_rounding:
-            # apply stochastic rounding
-            copy_stochastic(p, p_data_fp32)
+        if p.dtype != torch.float32:
+            if self.stochastic_rounding:
+                # apply stochastic rounding
+                copy_stochastic(p, p_data_fp32)
+            else:
+                # round to nearest
+                update_parameter(p, p_data_fp32)
 
     @torch.no_grad()
     def _fused_hook(self, p):

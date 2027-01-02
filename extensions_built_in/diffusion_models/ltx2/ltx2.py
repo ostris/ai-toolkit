@@ -204,6 +204,58 @@ class AudioProcessor(torch.nn.Module):
         return mel.permute(0, 1, 3, 2).contiguous()
 
 
+def match_first_block_inputs(blocks):
+    """Give a compiled block 0 the input dtype / requires_grad every later block
+    sees, so one compiled graph serves the whole stack instead of two."""
+    first = blocks[0]
+    if not isinstance(first, torch._dynamo.eval_frame.OptimizedModule):
+        return
+    if getattr(first, "_inputs_matched", False):
+        return
+
+    # on the compiled wrapper, not the block: a hook on the block gets traced
+    def hook(mod, args, kwargs):
+        args = list(args)
+        block = mod._orig_mod
+        for i, (name, table) in enumerate(
+            (
+                ("hidden_states", block.scale_shift_table),
+                ("audio_hidden_states", block.audio_scale_shift_table),
+            )
+        ):
+            x = args[i] if i < len(args) else kwargs[name]
+            # block outputs promote to the scale_shift_table dtype
+            x = x.to(torch.promote_types(x.dtype, table.dtype))
+            if torch.is_grad_enabled() and not x.requires_grad:
+                x = x.detach().requires_grad_(True)
+            if i < len(args):
+                args[i] = x
+            else:
+                kwargs[name] = x
+        return tuple(args), kwargs
+
+    first.register_forward_pre_hook(hook, with_kwargs=True)
+    first._inputs_matched = True
+
+
+def run_perturbed_blocks_eager(blocks):
+    """Skip torch.compile for a block's STG (perturbed) call: it branches on a
+    tensor value, which splits the block into many graphs."""
+    for block in blocks:
+        if not isinstance(block, torch._dynamo.eval_frame.OptimizedModule):
+            continue
+        if getattr(block, "_perturbed_eager", False):
+            continue
+
+        def forward(*args, _block=block._orig_mod, _compiled=block.forward, **kwargs):
+            if kwargs.get("perturbation_mask") is not None:
+                return _block(*args, **kwargs)
+            return _compiled(*args, **kwargs)
+
+        block.forward = forward
+        block._perturbed_eager = True
+
+
 class LTX2Model(BaseModel):
     arch = "ltx2"
     ltx_version = "2.0"
@@ -686,6 +738,7 @@ class LTX2Model(BaseModel):
             extra["audio_modality_scale"] = 3.0
             extra["audio_guidance_rescale"] = 0.7
             extra["spatio_temporal_guidance_blocks"] = [28]
+            run_perturbed_blocks_eager(unwrap_model(self.model).transformer_blocks)
             extra["use_cross_timestep"] = (
                 True  # they dont set this in some examples in diffusers, but I believe it should always be true for 2.3
             )
@@ -1004,6 +1057,8 @@ class LTX2Model(BaseModel):
         # calculating the cross attention modulation parameters. `True` is the newer (e.g. LTX-2.3) behavior;
         # `False` is the legacy LTX-2.0 behavior.
         use_cross_timestep = self.ltx_version in ("2.3", "2.5")
+
+        match_first_block_inputs(unwrap_model(self.model).transformer_blocks)
 
         noise_pred_video, noise_pred_audio = self.transformer(
             hidden_states=packed_latents,

@@ -13,6 +13,8 @@ import threading
 import time
 from typing import Callable, Literal, Optional
 
+from toolkit.ui_db import connect_ui_db
+
 AITK_Status = Literal["running", "stopped", "error", "completed", "queued"]
 
 
@@ -32,9 +34,7 @@ class UIJobStatus:
 
     # ---- db plumbing ----
     def _connect(self):
-        conn = sqlite3.connect(self.sqlite_db_path, timeout=30.0)
-        conn.isolation_level = None
-        return conn
+        return connect_ui_db(self.sqlite_db_path)
 
     def _retry(self, fn, max_retries=3, base_delay=2.0):
         last = None

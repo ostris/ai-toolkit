@@ -730,6 +730,18 @@ class BaseSDTrainProcess(BaseTrainProcess):
             self.ema.train()
         flush()
 
+    def get_param_names(self):
+        # {param: name} for everything that could be training
+        modules = [self.network, self.adapter, self.embedding, self.decorator, self.sd.unet, self.sd.refiner_unet]
+        text_encoder = self.sd.text_encoder
+        modules += text_encoder if isinstance(text_encoder, list) else [text_encoder]
+        names = {}
+        for module in modules:
+            if isinstance(module, torch.nn.Module):
+                for name, param in module.named_parameters():
+                    names.setdefault(param, name.replace('_orig_mod.', ''))
+        return names
+
     # Called before the model is loaded
     def hook_before_model_load(self):
         # override in subclass
@@ -1049,6 +1061,10 @@ class BaseSDTrainProcess(BaseTrainProcess):
             with self.timer('prepare_prompt'):
                 prompts = batch.get_caption_list()
                 is_reg_list = batch.get_is_reg_list()
+                # already falls back to the global trigger word when the dataset has none
+                trigger_list = [
+                    (file_item.trigger_word, file_item.add_trigger_if_missing) for file_item in batch.file_items
+                ]
 
                 is_any_reg = any([is_reg for is_reg in is_reg_list])
 
@@ -1060,13 +1076,15 @@ class BaseSDTrainProcess(BaseTrainProcess):
                     # double batch and add short captions to the end
                     prompts = prompts + batch.get_caption_short_list()
                     is_reg_list = is_reg_list + is_reg_list
+                    trigger_list = trigger_list + trigger_list
                 if self.model_config.refiner_name_or_path is not None and self.train_config.train_unet:
                     prompts = prompts + prompts
                     is_reg_list = is_reg_list + is_reg_list
+                    trigger_list = trigger_list + trigger_list
 
                 conditioned_prompts = []
 
-                for prompt, is_reg in zip(prompts, is_reg_list):
+                for prompt, is_reg, (trigger_word, add_trigger) in zip(prompts, is_reg_list, trigger_list):
 
                     # make sure the embedding is in the prompts
                     if self.embedding is not None:
@@ -1083,12 +1101,12 @@ class BaseSDTrainProcess(BaseTrainProcess):
                             add_if_not_present=not is_reg,
                         )
 
-                    # make sure trigger is in the prompts if not a regularization run
-                    if self.trigger_word is not None:
+                    # make sure trigger is in the prompts. regs only get one set on their own dataset
+                    if trigger_word is not None:
                         prompt = self.sd.inject_trigger_into_prompt(
                             prompt,
-                            trigger=self.trigger_word,
-                            add_if_not_present=not is_reg,
+                            trigger=trigger_word,
+                            add_if_not_present=add_trigger,
                         )
 
                     if not is_reg and self.train_config.prompt_saturation_chance > 0.0:
@@ -2173,6 +2191,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
         optimizer = get_optimizer(self.params, optimizer_type, learning_rate=self.train_config.lr,
                                   optimizer_params=self.train_config.optimizer_params)
         self.optimizer = optimizer
+        if hasattr(optimizer, 'set_param_names'):
+            optimizer.set_param_names(self.get_param_names())
         
         # set it to do paramiter swapping
         if self.train_config.do_paramiter_swapping:
@@ -2717,6 +2737,13 @@ class BaseSDTrainProcess(BaseTrainProcess):
                         )
                     else:
                         learning_rate = optimizer.param_groups[0]['lr']
+
+                    if hasattr(optimizer, 'get_additional_logs'):
+                        opt_logs = optimizer.get_additional_logs()
+                        if opt_logs:
+                            if self.additional_logs is None:
+                                self.additional_logs = {}
+                            self.additional_logs.update(opt_logs)
 
                     prog_bar_string = f"lr: {learning_rate:.1e}"
                     for key, value in loss_dict.items():

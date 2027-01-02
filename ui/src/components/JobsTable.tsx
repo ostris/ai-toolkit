@@ -6,13 +6,15 @@ import { GpuInfo } from '@/types';
 import JobActionBar from './JobActionBar';
 import { Job, Queue } from '@prisma/client';
 import useQueueList from '@/hooks/useQueueList';
+import useJobSizes from '@/hooks/useJobSizes';
 import classNames from 'classnames';
 import { startQueue, stopQueue } from '@/utils/queue';
 import { CgSpinner } from 'react-icons/cg';
 import useGPUInfo from '@/hooks/useGPUInfo';
 import { openConfirm } from '@/components/ConfirmModal';
 import { deleteJob, getTotalSteps, stopJob } from '@/utils/jobs';
-import { Trash2 } from 'lucide-react';
+import { formatAge, formatBytes } from '@/utils/basic';
+import { Calendar, Trash2 } from 'lucide-react';
 
 interface JobsTableProps {
   autoStartQueue?: boolean;
@@ -24,6 +26,9 @@ export default function JobsTable({ onlyActive = false, job_type = null }: JobsT
   const { jobs, status, refreshJobs } = useJobsList({ onlyActive, reloadInterval: 5000, job_type });
   const { queues, status: queueStatus, refreshQueues } = useQueueList();
   const { gpuList, isGPUInfoLoaded } = useGPUInfo();
+  // the dashboard table skips sorting and the size and last updated columns
+  const isFullList = !onlyActive;
+  const { sizes } = useJobSizes(isFullList);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [deleteProgress, setDeleteProgress] = useState<{ done: number; total: number } | null>(null);
 
@@ -124,6 +129,7 @@ export default function JobsTable({ onlyActive = false, job_type = null }: JobsT
     {
       title: 'Name',
       key: 'name',
+      sortValue: row => (row.job_type === 'caption' ? (row.job_ref || '').split(/[/\\]/).pop() : row.name),
       render: row => {
         let title = row.name;
         let href = `/jobs/${row.id}`;
@@ -159,6 +165,8 @@ export default function JobsTable({ onlyActive = false, job_type = null }: JobsT
     {
       title: 'Steps',
       key: 'steps',
+      sortValue: row => (getTotalSteps(row) ? row.step : null),
+      firstSortDirection: 'desc',
       render: row => {
         const totalSteps = getTotalSteps(row);
         if (!totalSteps) {
@@ -180,13 +188,46 @@ export default function JobsTable({ onlyActive = false, job_type = null }: JobsT
         );
       },
     },
+    ...(isFullList
+      ? ([
+          {
+            title: 'Size',
+            key: 'size',
+            className: 'whitespace-nowrap text-gray-400',
+            sortValue: row => sizes[row.id],
+            firstSortDirection: 'desc',
+            render: row => {
+              const size = sizes[row.id];
+              if (size === undefined) return <></>;
+              return <>{size === null ? '-' : formatBytes(size)}</>;
+            },
+          },
+          {
+            title: (
+              <span title="Last Updated">
+                <Calendar className="w-4 h-4" aria-label="Last Updated" />
+              </span>
+            ),
+            key: 'updated_at',
+            className: 'whitespace-nowrap text-gray-400',
+            sortValue: row => new Date(row.updated_at).getTime(),
+            firstSortDirection: 'desc',
+            render: row => {
+              const updatedAt = new Date(row.updated_at);
+              return <span title={updatedAt.toLocaleString()}>{formatAge(updatedAt)}</span>;
+            },
+          },
+        ] as TableColumn[])
+      : []),
     {
       title: 'GPU',
       key: 'gpu_ids',
+      sortValue: row => row.gpu_ids,
     },
     {
       title: 'Status',
       key: 'status',
+      sortValue: row => row.status,
       render: row => {
         let statusClass = 'text-gray-400';
         if (row.status === 'completed') statusClass = 'text-green-400';
@@ -199,6 +240,7 @@ export default function JobsTable({ onlyActive = false, job_type = null }: JobsT
     {
       title: 'Info',
       key: 'info',
+      sortValue: row => row.info || null,
       className: 'truncate max-w-xs',
     },
     {
@@ -339,6 +381,7 @@ export default function JobsTable({ onlyActive = false, job_type = null }: JobsT
                 rows={jobsDict[gpuKey].jobs}
                 isLoading={isLoading}
                 onRefresh={refresh}
+                sortable={isFullList}
                 theadClassName={
                   queue?.is_running
                     ? 'bg-green-700 dark:bg-green-950 text-white dark:text-gray-400'
@@ -355,7 +398,13 @@ export default function JobsTable({ onlyActive = false, job_type = null }: JobsT
               <h2 className="font-semibold text-gray-100">Idle</h2>
             </div>
           </div>
-          <UniversalTable columns={columns} rows={jobsDict['Idle'].jobs} isLoading={isLoading} onRefresh={refresh} />
+          <UniversalTable
+            columns={columns}
+            rows={jobsDict['Idle'].jobs}
+            isLoading={isLoading}
+            onRefresh={refresh}
+            defaultSort={{ key: 'updated_at', direction: 'desc' }}
+          />
         </div>
       )}
     </div>

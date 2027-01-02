@@ -3,6 +3,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import fs from 'fs';
 import path from 'path';
 import { getDatasetsRoot, getTrainingFolder } from '@/server/settings';
+import { clearFolderSizeForFile } from '@/server/folderSizes';
 
 export async function POST(request: NextRequest) {
   try {
@@ -47,6 +48,7 @@ export async function POST(request: NextRequest) {
     }
 
     await fs.promises.unlink(resolvedFilePath);
+    clearFolderSizeForFile(resolvedFilePath);
 
     return NextResponse.json({ success: true });
   } catch (error) {

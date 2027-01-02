@@ -70,6 +70,10 @@ export default function TrainingForm() {
 
         migrateJobConfig(parsed);
         setJobConfig(parsed);
+        const pType = parsed?.config?.process?.[0]?.type;
+        if (pType && !jobTypeOptions.some(o => o.value === pType)) {
+          setShowAdvancedView(true);
+        }
       } catch (err) {
         console.error('Failed to parse config file:', err);
         alert('Failed to parse config file. Please check the file format.');
@@ -92,9 +96,11 @@ export default function TrainingForm() {
       const defaultDatasetPath = defaultDatasetConfig.folder_path;
       // Use functional updater so we check the *current* state, not a stale closure
       setJobConfig((prev: JobConfig) => {
+        const dsList = prev?.config?.process?.[0]?.datasets;
+        if (!Array.isArray(dsList)) return prev;
         let updated = prev;
-        for (let i = 0; i < prev.config.process[0].datasets.length; i++) {
-          if (prev.config.process[0].datasets[i].folder_path === defaultDatasetPath) {
+        for (let i = 0; i < dsList.length; i++) {
+          if (dsList[i].folder_path === defaultDatasetPath) {
             updated = setNestedValue(updated, datasetOptions[0].value, `config.process[0].datasets[${i}].folder_path`);
           }
         }
@@ -115,6 +121,10 @@ export default function TrainingForm() {
           const newJobConfig = migrateJobConfig(JSON.parse(data.job_config));
           newJobConfig.config.name = `${newJobConfig.config.name}_copy`;
           setJobConfig(newJobConfig);
+          const pType = newJobConfig?.config?.process?.[0]?.type;
+          if (pType && !jobTypeOptions.some(o => o.value === pType)) {
+            setShowAdvancedView(true);
+          }
         })
         .catch(error => console.error('Error fetching training:', error));
     }
@@ -128,7 +138,12 @@ export default function TrainingForm() {
         .then(data => {
           console.log('Training:', data);
           setGpuIDs(data.gpu_ids);
-          setJobConfig(migrateJobConfig(JSON.parse(data.job_config)));
+          const loaded = migrateJobConfig(JSON.parse(data.job_config));
+          setJobConfig(loaded);
+          const pType = loaded?.config?.process?.[0]?.type;
+          if (pType && !jobTypeOptions.some(o => o.value === pType)) {
+            setShowAdvancedView(true);
+          }
         })
         .catch(error => console.error('Error fetching training:', error));
     }

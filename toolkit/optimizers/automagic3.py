@@ -335,6 +335,7 @@ class Automagic3(torch.optim.Optimizer):
         }
         self._group_num: List = [None] * len(self.param_groups)
         self._group_den: List = [None] * len(self.param_groups)
+        self._group_lr_t: List = [None] * len(self.param_groups)
 
     @classmethod
     def _stochastic_copy_(cls, dst: torch.Tensor, src_fp32: torch.Tensor) -> None:
@@ -371,12 +372,21 @@ class Automagic3(torch.optim.Optimizer):
         # The group lr, mirrored per param (every param in a group receives
         # identical multiplicative nudges, so these stay equal; storing per
         # param rides the normal state_dict machinery and tolerates
-        # multi-device groups).
-        state["lr"] = torch.tensor(
-            min(max(float(group["lr"]), group["min_lr"]), group["max_lr"]),
-            dtype=torch.float32,
-            device=p.device,
-        )
+        # multi-device groups). Inherit live group lr so dropped/restarted
+        # params (e.g. merge_network_on_save) never desync from kept siblings.
+        gi = self._param_group_index.get(p)
+        group_lr = self._group_lr_t[gi] if gi is not None else None
+        if group_lr is not None:
+            state["lr"] = group_lr.to(device=p.device, dtype=torch.float32, copy=True)
+        else:
+            lr_t = torch.tensor(
+                min(max(float(group["lr"]), group["min_lr"]), group["max_lr"]),
+                dtype=torch.float32,
+                device=p.device,
+            )
+            state["lr"] = lr_t
+            if gi is not None:
+                self._group_lr_t[gi] = lr_t.clone()
         # Ring buffer of per-element update sign bits, one 1-bit-packed
         # plane per step (H/8 bytes per element). Sums are recomputed from
         # the planes each step rather than stored -- the history is the
@@ -603,24 +613,43 @@ class Automagic3(torch.optim.Optimizer):
             den = self._group_den[gi]
             signal = num.div_(den.clamp_(min=1e-30)).clamp_(-1.0, 1.0)
             factor = torch.exp(signal)
+            group_lr = self._group_lr_t[gi]
+            if group_lr is None:
+                for p in group["params"]:
+                    st = self.state.get(p)
+                    if st is not None and "lr" in st:
+                        group_lr = st["lr"].clone()
+                        break
+                if group_lr is None:
+                    group_lr = torch.tensor(
+                        min(max(float(group["lr"]), group["min_lr"]), group["max_lr"]),
+                        dtype=torch.float32,
+                        device=factor.device,
+                    )
+                self._group_lr_t[gi] = group_lr
+            f = factor if factor.device == group_lr.device else factor.to(group_lr.device)
+            # Keep the adapted lr inside [min_lr, max_lr]. At the defaults
+            # this is a numerical overflow guard only (decades outside the
+            # usable range); tighter user-set bounds act as hard rails on
+            # the controller.
+            group_lr.mul_(f).clamp_(min=group["min_lr"], max=group["max_lr"])
             for p in group["params"]:
                 st = self.state.get(p)
                 if st is None or "lr" not in st:
                     continue
                 lr_t = st["lr"]
-                f = factor if factor.device == lr_t.device else factor.to(lr_t.device)
-                # Keep the adapted lr inside [min_lr, max_lr]. At the defaults
-                # this is a numerical overflow guard only (decades outside the
-                # usable range); tighter user-set bounds act as hard rails on
-                # the controller.
-                lr_t.mul_(f).clamp_(min=group["min_lr"], max=group["max_lr"])
+                lr_t.copy_(group_lr if group_lr.device == lr_t.device else group_lr.to(lr_t.device))
             self._group_num[gi] = None
             self._group_den[gi] = None
 
     def get_learning_rates(self) -> List[float]:
         # Reporting helper: the (shared) lr of each param group.
         out = []
-        for group in self.param_groups:
+        for gi, group in enumerate(self.param_groups):
+            group_lr = self._group_lr_t[gi] if gi < len(self._group_lr_t) else None
+            if group_lr is not None:
+                out.append(float(group_lr))
+                continue
             lrs = [
                 self.state[p]["lr"]
                 for p in group["params"]
@@ -698,3 +727,11 @@ class Automagic3(torch.optim.Optimizer):
         # The parent rebuilt the group dicts; remap params to groups and
         # reset the vote accumulators.
         self._rebuild_group_index()
+        for gi, group in enumerate(self.param_groups):
+            for p in group["params"]:
+                st = self.state.get(p)
+                if st is not None and isinstance(st.get("lr"), torch.Tensor):
+                    self._group_lr_t[gi] = st["lr"].clamp(
+                        min=group["min_lr"], max=group["max_lr"]
+                    ).clone()
+                    break

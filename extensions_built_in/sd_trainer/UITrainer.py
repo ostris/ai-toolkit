@@ -1,6 +1,5 @@
 from collections import OrderedDict
 import os
-import sqlite3
 import asyncio
 import concurrent.futures
 from extensions_built_in.sd_trainer.SDTrainer import SDTrainer
@@ -8,6 +7,7 @@ from typing import Literal, Optional
 import threading
 import time
 import signal
+from toolkit.ui_db import connect_ui_db
 
 AITK_Status = Literal["running", "stopped", "error", "completed"]
 
@@ -104,9 +104,7 @@ class UITrainer(SDTrainer):
 
     def _db_connect(self):
         """Create a new connection for each operation to avoid locking."""
-        conn = sqlite3.connect(self.sqlite_db_path, timeout=10.0)
-        conn.isolation_level = None  # Enable autocommit mode
-        return conn
+        return connect_ui_db(self.sqlite_db_path, timeout=10.0)
 
     def should_stop(self):
         def _check_stop():
