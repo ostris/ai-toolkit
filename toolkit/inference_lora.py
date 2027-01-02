@@ -243,10 +243,14 @@ class InferenceLoRA:
 
     @staticmethod
     def _roots(holder) -> List[Tuple[str, torch.nn.Module, dict, dict]]:
-        """(kind, root module, dotted-name map, flat-name map) for the DiT and TEs."""
+        """(kind, root module, dotted-name map, flat-name map) for diffusion and TEs."""
         roots = []
-        dit = getattr(holder, "model", None)
-        if isinstance(dit, torch.nn.Module):
+        seen = set()
+        for attr in ("model", "unet"):
+            dit = getattr(holder, attr, None)
+            if not isinstance(dit, torch.nn.Module) or id(dit) in seen:
+                continue
+            seen.add(id(dit))
             names = dict(dit.named_modules())
             roots.append(("dit", dit, names, {n.replace(".", "_"): n for n in names}))
         tes = getattr(holder, "text_encoder", None)
